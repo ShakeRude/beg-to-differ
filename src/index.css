@@ -1,0 +1,101 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 155 16% 7%;
+    --foreground: 45 25% 92%;
+    --card: 155 13% 10%;
+    --card-foreground: 45 25% 92%;
+    --popover: 155 14% 9%;
+    --popover-foreground: 45 25% 92%;
+    --primary: 42 52% 54%;
+    --primary-foreground: 155 20% 8%;
+    --secondary: 155 12% 15%;
+    --secondary-foreground: 45 20% 88%;
+    --muted: 155 10% 16%;
+    --muted-foreground: 45 8% 62%;
+    --accent: 42 45% 50%;
+    --accent-foreground: 155 20% 8%;
+    --destructive: 4 62% 50%;
+    --destructive-foreground: 45 25% 95%;
+    --border: 155 10% 20%;
+    --input: 155 10% 22%;
+    --ring: 42 52% 54%;
+    --radius: 0.625rem;
+    --sidebar-background: 155 16% 8%;
+    --sidebar-foreground: 45 20% 88%;
+    --sidebar-primary: 42 52% 54%;
+    --sidebar-primary-foreground: 155 20% 8%;
+    --sidebar-accent: 155 12% 15%;
+    --sidebar-accent-foreground: 45 20% 88%;
+    --sidebar-border: 155 10% 20%;
+    --sidebar-ring: 42 52% 54%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+    font-size: 16px;
+    line-height: 1.65;
+  }
+  .font-display {
+    font-family: 'Noto Serif SC', 'Spectral', 'Songti SC', 'SimSun', serif;
+  }
+  .font-en-display {
+    font-family: 'Spectral', 'Noto Serif SC', Georgia, serif;
+  }
+}
+
+@layer components {
+  .chamber-bg {
+    background:
+      radial-gradient(1200px 500px at 50% -10%, hsl(42 40% 20% / 0.25), transparent 60%),
+      radial-gradient(800px 400px at 85% 110%, hsl(155 30% 14% / 0.5), transparent 60%),
+      hsl(155 16% 7%);
+  }
+  .card-line {
+    @apply border border-border bg-card;
+  }
+  .timer-ring-svg circle {
+    transition: stroke-dashoffset 0.5s linear;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* 复盘报告打印版式：仅打印报告区，黑白高对比 */
+.print-report { display: none; }
+@media print {
+  body { background: #fff !important; }
+  body * { visibility: hidden; }
+  .print-report, .print-report * { visibility: visible; }
+  .print-report {
+    display: block;
+    position: absolute;
+    inset: 0;
+    padding: 24px;
+    background: #fff;
+    color: #111;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .print-report h1 { font-size: 20px; font-weight: 800; margin-bottom: 4px; }
+  .print-report h2 { font-size: 14px; font-weight: 700; margin: 16px 0 6px; border-bottom: 1.5px solid #b08d2e; padding-bottom: 3px; color: #8a6d1f; }
+  .print-report table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  .print-report th, .print-report td { border: 1px solid #ccc; padding: 4px 6px; text-align: left; }
+  .print-report th { background: #f3ecd8; }
+  .print-report .meta { color: #555; font-size: 11px; }
+  .print-report li { margin: 3px 0; }
+}
