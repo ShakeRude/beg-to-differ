@@ -10,13 +10,13 @@ import { MOTION_BANK } from './engine/motions'
 import { detectTheme } from './engine/topics'
 import { buildCase, buildRoster, pickJudge, pickJudgePanel } from './engine/debaters'
 import { buildPrepScript, buildSoloPrepScript } from './engine/prep'
-import { adjudicate } from './engine/judge'
-import { loadLlmConfig, llmRfd } from './engine/llm'
+import { adjudicate, mergeLlmScores } from './engine/judge'
+import { loadLlmConfig, llmRfd, llmScoreSpeech } from './engine/llm'
 import { applyMatchPoints, bumpWeakness, sortedStandings, type Standing } from './engine/leaderboard'
 import { addRecord, dailyMotion, markDailyDone, recordsForMotion, type MatchRecord } from './engine/history'
 import type { Debater, FormatDef, SpeechRecord, Verdict } from './engine/types'
 
-type Phase = 'setup' | 'coach' | 'prep' | 'debate' | 'verdict' | 'stats' | 'daily'
+type Phase = 'setup' | 'coach' | 'prep' | 'debate' | 'aiScoring' | 'verdict' | 'stats' | 'daily'
 
 export default function App() {
   const [phase, setPhase] = useState<Phase>('setup')
@@ -49,9 +49,36 @@ export default function App() {
 
   const start = (c: GameConfig) => { setConfig(c); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setPhase(c.coach ? 'coach' : 'prep') }
 
-  const finishDebate = (records: SpeechRecord[], poiAskedByUser: number, userQuestions: string[] = []) => {
+  // LLM 裁判逐段发言动态评分：内置评分先出（保证永有结果），在线 AI 启用时对每段真实发言打分，
+  // 覆盖内置分——评分依据是场上说了什么，而不是赛前预制的规则系数
+  const finishDebate = async (records: SpeechRecord[], poiAskedByUser: number, userQuestions: string[] = []) => {
     if (!config || !game) return
-    const v = adjudicate({ format: format!, records, debaters: game.roster, motion: config.motion, propCase: game.propCase, oppCase: game.oppCase, poiAskedByUser, userPoiQuestions: userQuestions }, game.panel)
+    const v0 = adjudicate({ format: format!, records, debaters: game.roster, motion: config.motion, propCase: game.propCase, oppCase: game.oppCase, poiAskedByUser, userPoiQuestions: userQuestions }, game.panel)
+    const cfg = loadLlmConfig()
+    let v = v0
+    if (cfg.enabled && cfg.apiKey.trim()) {
+      setPhase('aiScoring')
+      try {
+        const results = await Promise.all(records.map(async rec => {
+          const slot = format!.slots.find(s => s.id === rec.slotId)
+          if (!slot || slot.kind === 'prepbreak' || slot.kind === 'crossexam') return null
+          return llmScoreSpeech(cfg, {
+            formatId: config.formatId,
+            slot,
+            speakerName: rec.speaker.name,
+            side: rec.speaker.side,
+            motion: config.motion,
+            level: config.level,
+            speechText: rec.userNotes?.trim() || rec.text,
+            usedSec: rec.usedSec,
+            poiAccepted: rec.poiAccepted,
+            poiOffered: rec.poiOffered,
+          })
+        }))
+        const merged = mergeLlmScores(v0, { format: format!, records, debaters: game.roster, motion: config.motion, propCase: game.propCase, oppCase: game.oppCase, poiAskedByUser, userPoiQuestions: userQuestions }, results, game.panel)
+        if (merged) v = merged
+      } catch { /* 评分失败保留内置评分 */ }
+    }
 
     // 积分榜：BP 按队伍排名 3-2-1-0；其余赛制胜 3 负 0，辩手总分作平分决胜
     let entries: Array<{ name: string; rank: number; total: number; won: boolean }>
@@ -96,9 +123,8 @@ export default function App() {
     setVerdict(v)
     setPhase('verdict')
     // 在线 AI：裁判英文 RFD 由大模型基于真实交锋与评分实时撰写（语音宣读更贴近现场）；失败保留内置版
-    const cfg = loadLlmConfig()
     if (cfg.enabled && cfg.apiKey.trim()) {
-      llmRfd(cfg, v, config.motion, config.userName)
+      llmRfd(cfg, v, config.motion, config.userName, records)
         .then(rfdEn => setVerdict(prev => (prev ? { ...prev, rfdEn } : prev)))
         .catch(() => { /* 回退内置 RFD */ })
     }
@@ -112,7 +138,7 @@ export default function App() {
     return { motion: m.text, side }
   }, [])
 
-  const phaseLabel = { setup: '① 赛前设置', coach: '② 赛前教练辅导', prep: '② 团队讨论 15:00', debate: '③ 正式比赛', verdict: '④ 裁判复盘与积分榜', stats: '📊 数据中心', daily: '🌅 每日一题' }[phase]
+  const phaseLabel = { setup: '① 赛前设置', coach: '② 赛前教练辅导', prep: '② 团队讨论 15:00', debate: '③ 正式比赛', aiScoring: '④ AI 裁判评分中', verdict: '④ 裁判复盘与积分榜', stats: '📊 数据中心', daily: '🌅 每日一题' }[phase]
 
   return (
     <div className="min-h-dvh chamber-bg">
@@ -190,6 +216,21 @@ export default function App() {
             incomingPoi={config.incomingPoi}
             onFinish={finishDebate}
           />
+        )}
+
+        {phase === 'aiScoring' && config && game && (
+          <div className="mx-auto flex max-w-6xl flex-col items-center gap-4 px-4 py-24 text-center">
+            <div className="text-5xl">⚖️</div>
+            <div className="font-display text-xl font-bold text-primary">AI 裁判正在逐段评分</div>
+            <p className="text-sm text-muted-foreground">
+              裁判正在按赛制评分标准审阅每位选手的场上发言（内容质量 / 表达 / 策略），基于实际表现动态打分——通常十几秒
+            </p>
+            <div className="flex gap-1.5">
+              <span className="h-2 w-2 animate-bounce rounded-full bg-primary/70 [animation-delay:-0.3s]" />
+              <span className="h-2 w-2 animate-bounce rounded-full bg-primary/70 [animation-delay:-0.15s]" />
+              <span className="h-2 w-2 animate-bounce rounded-full bg-primary/70" />
+            </div>
+          </div>
         )}
 
         {phase === 'verdict' && config && verdict && game && (

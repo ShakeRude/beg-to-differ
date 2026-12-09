@@ -1,11 +1,11 @@
 import { useRef, useState } from 'react'
 import { loadLlmConfig, saveLlmConfig, testConnection, PROVIDERS, type LlmConfig } from '../engine/llm'
-import { loadVolcTts, saveVolcTts, testVolcVoice, volcReady, VOLC_VOICE_CATALOG, getSpeechRate, setSpeechRate, SPEECH_RATE_PRESETS, type VolcTtsConfig } from '../engine/speech'
+import { loadVolcTts, saveVolcTts, testVolcVoice, testVolcVoiceById, volcReady, VOLC_VOICE_CATALOG, JUDGE_VOICE_ID, COACH_VOICE_ID, getSpeechRate, setSpeechRate, SPEECH_RATE_PRESETS, loadPoiAcceptRate, savePoiAcceptRate, type VolcTtsConfig } from '../engine/speech'
 import { saveShowZh } from '../engine/bilingual'
 import { useShowZh } from './Bilingual'
 
-/** 参与导出/导入的 localStorage 键（引擎与语音配置 + 语音偏好） */
-const EXPORT_KEYS = ['wbd-llm-config', 'wbd-voice-config', 'debate-speech-rate', 'debate-tts-enabled']
+/** 参与导出/导入的 localStorage 键（引擎与语音配置 + 语音偏好 + POI 接受率） */
+const EXPORT_KEYS = ['wbd-llm-config', 'wbd-voice-config', 'debate-speech-rate', 'debate-tts-enabled', 'wbd-poi-accept-rate']
 
 /** 引擎与语音设置弹窗：在线 AI / 豆包真人语音 / 语音速度 / 中文字幕 / 配置备份恢复 + 更多功能入口。配置自动持久化在本浏览器 localStorage。 */
 export default function SettingsModal({ onClose, onDaily, onStats, onArsenal }: {
@@ -59,11 +59,30 @@ export default function SettingsModal({ onClose, onDaily, onStats, onArsenal }: 
       setVolcTestMsg(`测试失败：${e instanceof Error ? e.message : String(e)}。常见原因：API Key 填错（注意是在「豆包语音」控制台创建的 Key，方舟 LLM 的 Key 不通用）、未开通语音合成大模型 3.0、代理服务暂时不可用、音色 ID 无效。未配置成功时自动回退浏览器语音，比赛不受影响。`)
     }
   }
+  // 音色试听：逐个试听各角色真人发音（选手目录 + 裁判/教练专属音色）
+  const [playingVoice, setPlayingVoice] = useState<string | null>(null)
+  const [voiceErr, setVoiceErr] = useState('')
+  const playVoiceById = async (voiceId: string) => {
+    if (!volcCfg.apiKey.trim()) { setVoiceErr('请先填写上方的语音 API Key，再试听音色'); return }
+    if (playingVoice) return
+    setPlayingVoice(voiceId); setVoiceErr('')
+    try {
+      await testVolcVoiceById(voiceId)
+    } catch (e) {
+      setVoiceErr(`试听失败：${e instanceof Error ? e.message : String(e)}。常见原因：API Key 填错、未开通语音合成大模型 3.0、代理不可用、音色 ID 无效`)
+    } finally {
+      setPlayingVoice(null)
+    }
+  }
 
   // 全局语速：对所有仿真选手（真人语音与浏览器语音）统一生效，比赛/辅导页的 🗣 按钮共用同一档位
   const RATE_LABELS = ['×0.85 慢速', '×1.0 标准', '×1.25 较快', '×1.5 快速', '×2.0 超快速']
   const [speechRate, setSpeechRateState] = useState(getSpeechRate())
   const pickRate = (r: number) => { setSpeechRateState(r); setSpeechRate(r) }
+  // POI 应答接受率：我方发起 POI 时，对方按此概率接受（接受 → 说完当前句暂停作答，答完续讲；拒绝 → 继续发言）
+  const POI_ACCEPT_LABELS = ['10% 很少接受', '30% 偶尔接受', '50% 各半', '70% 多数接受', '100% 来者不拒']
+  const [poiAcceptRate, setPoiAcceptRateState] = useState(loadPoiAcceptRate())
+  const pickPoiAcceptRate = (r: number) => { setPoiAcceptRateState(r); savePoiAcceptRate(r) }
   // 中文字幕：语音始终英文，屏幕中文对照默认隐藏（方便家长按需查看）
   const showZh = useShowZh()
 
@@ -95,6 +114,7 @@ export default function SettingsModal({ onClose, onDaily, onStats, onArsenal }: 
       }
       setLlmCfg(loadLlmConfig())
       setVolcCfg(loadVolcTts())
+      setPoiAcceptRateState(loadPoiAcceptRate())
       setBackupMsg(`✓ 已恢复 ${n} 项配置，立即生效`)
     } catch (e) {
       setBackupMsg(`导入失败：${e instanceof Error ? e.message : String(e)}——请确认导入的是本软件导出的 wbd-settings.json`)
@@ -157,6 +177,22 @@ export default function SettingsModal({ onClose, onDaily, onStats, onArsenal }: 
               className={`relative h-7 w-12 shrink-0 rounded-full transition cursor-pointer ${showZh ? 'bg-amber-400' : 'bg-secondary border border-border'}`}>
               <span className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${showZh ? 'left-[22px]' : 'left-0.5'}`} />
             </button>
+          </div>
+        </section>
+
+        {/* POI 应答接受率 */}
+        <section className="mt-4 rounded-xl border border-border bg-card p-4">
+          <div>
+            <div className="font-display text-lg font-bold text-primary">🙋 POI 应答接受率</div>
+            <p className="mt-0.5 text-xs text-muted-foreground">你向仿真选手发起 POI 时，对方按此概率决定接不接受：拒绝 → 显示“对方拒绝”，对方继续发言不受影响；接受 → 对方说完当前这一句后暂停作答，答完你点「我已口头回应」即从断点续讲</p>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {[0.1, 0.3, 0.5, 0.7, 1].map((r, i) => (
+              <button key={r} onClick={() => pickPoiAcceptRate(r)}
+                className={`h-10 rounded-md border px-4 text-sm font-semibold cursor-pointer ${Math.abs(poiAcceptRate - r) < 0.01 ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-foreground hover:border-primary/60'}`}>
+                {POI_ACCEPT_LABELS[i]}
+              </button>
+            ))}
           </div>
         </section>
 
@@ -288,22 +324,52 @@ export default function SettingsModal({ onClose, onDaily, onStats, onArsenal }: 
                 <textarea rows={3} value={volcCfg.voices.join('\n')} onChange={e => updateVolc({ voices: e.target.value.split('\n').map(s => s.trim()).filter(Boolean) })}
                   className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs font-mono outline-none focus:border-primary" />
               </label>
-              <details className="rounded-md border border-border bg-background/60 px-3 py-2">
-                <summary className="cursor-pointer text-xs font-semibold text-muted-foreground">🎭 角色音色图鉴（系统按选手性别与口音人设自动分配；裁判/教练有专属音色）</summary>
-                <div className="mt-2 grid grid-cols-1 gap-1 text-[11px] text-muted-foreground sm:grid-cols-2">
-                  {VOLC_VOICE_CATALOG.map(v => (
-                    <div key={v.id} className="flex items-center gap-1.5">
-                      <span>{v.gender === 'f' ? '👩' : '👨'}</span>
-                      <span className="font-semibold text-foreground">{v.name}</span>
-                      <span>{v.accent === 'gb' ? '英式' : '美式'} · {v.character}</span>
-                    </div>
-                  ))}
-                  <div className="col-span-full mt-1 border-t border-border pt-1.5 space-y-1">
-                    <div>⚖️ 裁判宣读专属：<span className="font-semibold text-foreground">Peter 3.0</span>（磁性有声书男声，权威感）</div>
-                    <div>🎓 教练辅导专属：<span className="font-semibold text-foreground">Myra 3.0</span>（启发式教学女声，温和引导感）</div>
-                  </div>
+              {/* 角色音色试听面板：逐个试听各角色真人发音 */}
+              <div className="rounded-md border border-border bg-background/60 p-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-foreground">🎭 角色音色试听（点按任意音色即时试听）</p>
+                  {playingVoice && <span className="text-[11px] font-semibold text-primary">合成播放中…</span>}
                 </div>
-              </details>
+                <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {VOLC_VOICE_CATALOG.map(v => (
+                    <button key={v.id} onClick={() => playVoiceById(v.id)} disabled={!!playingVoice}
+                      className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] cursor-pointer transition-colors ${playingVoice === v.id ? 'border-primary/60 bg-primary/10' : 'border-border hover:border-primary/40 hover:bg-primary/5'}`}>
+                      <span className="min-w-0">
+                        <span className="font-semibold text-foreground">{v.gender === 'f' ? '👩' : '👨'} {v.name}</span>
+                        <span className="text-muted-foreground"> · {v.accent === 'gb' ? '英式' : '美式'} · {v.character}</span>
+                      </span>
+                      <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${playingVoice === v.id ? 'border-primary/60 bg-primary/10 text-primary' : 'border-border text-muted-foreground'}`}>
+                        {playingVoice === v.id ? '▶ 播放中' : '▶ 试听'}
+                      </span>
+                    </button>
+                  ))}
+                  {/* 裁判 / 教练专属音色 */}
+                  <button onClick={() => playVoiceById(JUDGE_VOICE_ID)} disabled={!!playingVoice}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] cursor-pointer transition-colors ${playingVoice === JUDGE_VOICE_ID ? 'border-primary/60 bg-primary/10' : 'border-border hover:border-primary/40 hover:bg-primary/5'}`}>
+                    <span className="min-w-0">
+                      <span className="font-semibold text-foreground">⚖️ Peter 3.0</span>
+                      <span className="text-muted-foreground"> · 裁判宣读 · 磁性有声书男声</span>
+                    </span>
+                    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${playingVoice === JUDGE_VOICE_ID ? 'border-primary/60 bg-primary/10 text-primary' : 'border-border text-muted-foreground'}`}>
+                      {playingVoice === JUDGE_VOICE_ID ? '▶ 播放中' : '▶ 试听'}
+                    </span>
+                  </button>
+                  <button onClick={() => playVoiceById(COACH_VOICE_ID)} disabled={!!playingVoice}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] cursor-pointer transition-colors ${playingVoice === COACH_VOICE_ID ? 'border-primary/60 bg-primary/10' : 'border-border hover:border-primary/40 hover:bg-primary/5'}`}>
+                    <span className="min-w-0">
+                      <span className="font-semibold text-foreground">🎓 Myra 3.0</span>
+                      <span className="text-muted-foreground"> · 教练辅导 · 启发式教学女声</span>
+                    </span>
+                    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] ${playingVoice === COACH_VOICE_ID ? 'border-primary/60 bg-primary/10 text-primary' : 'border-border text-muted-foreground'}`}>
+                      {playingVoice === COACH_VOICE_ID ? '▶ 播放中' : '▶ 试听'}
+                    </span>
+                  </button>
+                </div>
+                {voiceErr && <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300">{voiceErr}</p>}
+                <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                  系统按选手性别与口音人设从上方音色池自动分配（同人同声，尽量不同人不同声）；裁判宣读与教练辅导固定使用专属音色。语速由顶部「语音速度」档位统一控制。未配置 API Key 时试听不可用。
+                </p>
+              </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <button onClick={() => updateVolc({ enabled: !volcCfg.enabled })}
                   className={`h-10 rounded-md border px-5 text-sm font-semibold cursor-pointer ${volcCfg.enabled ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-300' : 'border-border text-muted-foreground'}`}>

@@ -272,16 +272,84 @@ export async function llmCoachReact(cfg: LlmConfig, answer: string, stageQuestio
   return { en, zh }
 }
 
+/** LLM 裁判逐段发言评分：按赛制评分标准对每段真实发言打分（内容质量/表达/策略），失败返回 null 由调用方回退内置评分 */
+export interface LlmSpeechScore { slotId: string; categories: Array<{ label: string; score: number; max: number }>; total: number; comment: string }
+
+export async function llmScoreSpeech(cfg: LlmConfig, p: {
+  formatId: string
+  slot: SpeechSlot
+  speakerName: string
+  side: Side
+  motion: string
+  level: Level
+  /** 本段实际发言文本（用户用要点/转写稿，AI 用其发言稿） */
+  speechText: string
+  usedSec: number
+  poiAccepted: number
+  poiOffered: number
+}): Promise<LlmSpeechScore | null> {
+  const isReply = p.slot.kind === 'reply'
+  const criteria: Array<{ label: string; max: number }> =
+    p.formatId === 'wsda'
+      ? [
+          { label: 'Analysis', max: 2 }, { label: 'Reasoning', max: 2 }, { label: 'Rebuttal', max: 2 },
+          { label: 'Cross Examination', max: 2 }, { label: 'Delivery', max: 2 }, { label: 'Overall Impact', max: 2 },
+        ]
+      : [
+          { label: 'Content', max: isReply ? 20 : 40 }, { label: 'Style', max: isReply ? 20 : 40 }, { label: 'Strategy', max: isReply ? 10 : 20 },
+        ]
+  const base = p.formatId === 'wsda' ? 18 : 0
+  const system = [
+    `You are a strict but fair judge at an English debate tournament, scoring ONE speech against the official criteria.`,
+    `Format: ${p.formatId === 'wsda' ? 'WSDA Junior Extemporaneous (base 18 + six categories, each 0-2)' : p.formatId === 'bp' ? 'British Parliamentary' : 'World Schools style'}. Motion: "${p.motion}".`,
+    `Speaker: ${p.speakerName} (${p.side === 'prop' ? 'Proposition' : 'Opposition'}), ${p.level} level, speaking as ${p.slot.label} — duty: ${p.slot.duty}.`,
+    `Criteria and max points: ${criteria.map(c => `${c.label} (max ${c.max})`).join(', ')}.`,
+    'Score strictly on what the speech ACTUALLY delivered, not on expectations:',
+    '- Content/Analysis: are claims backed by mechanisms (why it happens), examples, weighing (why it matters more)?',
+    '- Reasoning: is the causal chain complete or does it jump from premise to conclusion?',
+    '- Rebuttal: does it engage the opponent\'s actual arguments or just restate position?',
+    '- Strategy: time discipline, POI handling, role duty fulfilled.',
+    `Speech text: "${p.speechText.slice(0, 1600)}"`,
+    `Time used: ${Math.round(p.usedSec)}s of ${p.slot.durationSec}s; POIs accepted: ${p.poiAccepted}, offered: ${p.poiOffered}.`,
+    'Output ONLY strict JSON, no prose: {"categories":[{"label":"<name>","score":<number within 0-max>}...],"total":<sum, plus 18 base for WSDA>,"comment":"<one short judge comment in English>"}',
+  ].join('\n')
+  const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Score this speech now.' }], { maxTokens: 320, timeoutMs: 30000, temperature: 0.3 })
+  try {
+    const m = /\{[\s\S]*\}/.exec(raw)
+    if (!m) return null
+    const data = JSON.parse(m[0]) as { categories?: Array<{ label: string; score: number }>; total?: number; comment?: string }
+    if (!Array.isArray(data.categories) || !data.categories.length) return null
+    const llmCats = data.categories
+    const cats = criteria.map(c => {
+      const hit = llmCats.find(x => x.label.toLowerCase().startsWith(c.label.toLowerCase().slice(0, 6)))
+      const score = hit ? Math.max(0, Math.min(c.max, Number(hit.score) || 0)) : 0
+      return { label: c.label, score, max: c.max }
+    })
+    const total = Math.round((cats.reduce((a, c) => a + c.score, 0) + base) * 10) / 10
+    return { slotId: p.slot.id, categories: cats, total, comment: String(data.comment ?? '').slice(0, 120) }
+  } catch {
+    return null
+  }
+}
+
 /** 裁判英文 RFD：基于真实发言与评分生成现场判决理由 */
-export async function llmRfd(cfg: LlmConfig, v: Verdict, motion: string, userName: string): Promise<string> {
+export async function llmRfd(cfg: LlmConfig, v: Verdict, motion: string, userName: string, records: SpeechRecord[] = []): Promise<string> {
   const scores = v.speakerScores.map(s => `${s.speaker.name} (${s.speaker.side}): ${s.total}`).join(', ')
   const userNotes = v.speakerScores
     .filter(s => s.speaker.name === userName)
     .map(s => (s.breakdown ?? []).join(' '))
     .join(' ')
+  // 场上实际论证主线：从真实发言记录提取（各方立论/驳论/小结的实际内容），供 RFD 引用真实交锋
+  const clashLine = (side: 'prop' | 'opp') => {
+    const recs = records.filter(r => r.speaker.side === side && (r.userNotes?.trim() || r.text).length > 40)
+    if (!recs.length) return '(no speech record)'
+    return recs[0].text.slice(0, 900)
+  }
   const system = [
     'You are the chief judge of an English debate tournament delivering your Reason for Decision out loud.',
     `Motion: "${motion}". Winner: ${v.winner}. Speaker scores: ${scores}.`,
+    `What the proposition actually argued in the round (from their real speeches): ${clashLine('prop')}`,
+    `What the opposition actually argued in the round (from their real speeches): ${clashLine('opp')}`,
     `Judge notes on the human debater ${userName}: ${userNotes || '(no notes)'}`,
     `Key user weaknesses identified: ${v.weaknesses.join(', ') || 'none'}.`,
     'Deliver a spoken RFD of 180-260 English words: explain which side won the key clashes and WHY (mechanisms, weighing, evidence), name specific arguments, then give the human debater 2 concrete pieces of feedback — one praise quoting something they actually argued, one correction. Speak in second person to them. No headings, flowing speech.',

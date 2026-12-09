@@ -234,7 +234,7 @@ export function speak(text: string, opts: { pace?: number; voice?: VoiceSpec; la
   // 已配置豆包真人语音：优先走 seed-tts（音频自然无机械感），失败自动回退浏览器 TTS
   if (volcReady()) {
     stopSpeak()
-    volcSpeakChunks([text], {
+    volcSpeakChunks([text], [0], {
       voice: opts.voice,
       role: opts.role,
       onEnd: opts.onEnd,
@@ -376,15 +376,16 @@ function volcVoiceFor(spec: VoiceSpec | undefined, voices: string[], role?: 'jud
   return pool[seed % pool.length]
 }
 
-let volcAudio: HTMLAudioElement | null = null
 let volcToken = 0
+// 全部在播的真人语音音频元素：停止朗读时必须全部暂停，只清最后一个会漏掉链中间正在播的元素（与下一段重叠）
+const activeVolcAudios = new Set<HTMLAudioElement>()
 
 function stopVolcAudio() {
   volcToken += 1
-  if (volcAudio) {
-    try { volcAudio.pause(); volcAudio.src = '' } catch { /* ignore */ }
-    volcAudio = null
+  for (const a of activeVolcAudios) {
+    try { a.pause(); a.src = '' } catch { /* ignore */ }
   }
+  activeVolcAudios.clear()
 }
 
 async function fetchVolcAudio(text: string, voiceId: string): Promise<string> {
@@ -415,16 +416,20 @@ export interface VolcSpeakOpts {
   onEnd?: () => void
   /** 首句合成即失败（凭证错误/代理不可达等），调用方应回退浏览器 TTS */
   onFail?: () => void
+  /** 播放进度：每句块按 audio.currentTime/duration 插值回调全文绝对字符位置（字幕跟读同步用） */
+  onProgress?: (absCharPos: number) => void
 }
 
 /**
  * 用豆包真人语音依次播完一组句块（音频预渲染，句间自然无机械断点）。
+ * bases 为各句块在全文中的起始字符位置，用于 onProgress 换算绝对位置。
  * 返回 false 表示未配置豆包语音，调用方走浏览器 TTS。
  */
-export function volcSpeakChunks(chunks: string[], opts: VolcSpeakOpts = {}): boolean {
+export function volcSpeakChunks(chunks: string[], bases: number[], opts: VolcSpeakOpts = {}): boolean {
   const cfg = loadVolcTts()
   if (!cfg.enabled || !cfg.apiKey.trim() || !chunks.length) return false
   const voiceType = volcVoiceFor(opts.voice, cfg.voices, opts.role)
+  stopVolcAudio() // 新链启动前先停掉所有在播音频，杜绝上一段没读完就叠上下一段
   const tk = ++volcToken
   let i = 0
   let failed = false
@@ -435,14 +440,26 @@ export function volcSpeakChunks(chunks: string[], opts: VolcSpeakOpts = {}): boo
       return
     }
     const text = chunks[i]
+    const base = bases[i] ?? 0
     i += 1
     try {
       const url = await fetchVolcAudio(text, voiceType)
       if (tk !== volcToken) return
       const audio = new Audio(url)
-      volcAudio = audio
-      audio.onended = () => { if (tk === volcToken) void playNext() }
-      audio.onerror = () => { if (tk === volcToken) void playNext() }
+      activeVolcAudios.add(audio)
+      const done = () => {
+        activeVolcAudios.delete(audio)
+        fireInterruptAfterCurrent() // POI：当前句播完即停（触发时 stopSpeak 作废本链，下面的 playNext 自动终止）
+        if (tk === volcToken) void playNext()
+      }
+      audio.onended = done
+      audio.onerror = done
+      // 字幕同步：按本句块播放进度插值出全文绝对字符位置（真人语音无字词边界事件，只能靠播放进度对齐）
+      audio.ontimeupdate = () => {
+        if (tk !== volcToken || !audio.duration || !isFinite(audio.duration)) return
+        const ratio = Math.min(1, audio.currentTime / audio.duration)
+        opts.onProgress?.(base + Math.round(ratio * text.length))
+      }
       await audio.play()
     } catch {
       if (i === 1) {
@@ -460,17 +477,35 @@ export function volcSpeakChunks(chunks: string[], opts: VolcSpeakOpts = {}): boo
 
 /** 单句豆包语音（POI 应答、教练、备赛等）。返回 false 表示未配置，走浏览器 TTS。 */
 export function volcSpeak(text: string, opts: VolcSpeakOpts = {}): boolean {
-  return volcSpeakChunks([text], opts)
+  return volcSpeakChunks([text], [0], opts)
 }
 
 /** 测试豆包语音：合成并播放一句示例，失败抛错（供设置页自检） */
 export async function testVolcVoice(): Promise<void> {
+  stopSpeak() // 试听前停掉正在进行的朗读，避免与比赛语音叠音
   const cfg = loadVolcTts()
   const url = await fetchVolcAudio(
     'Thank you judge. This is a test of the Doubao natural voice for We Beg to Differ.',
     cfg.voices[0] ?? DEFAULT_VOLC_VOICES[0],
   )
   const a = new Audio(url)
+  activeVolcAudios.add(a)
+  a.onended = () => activeVolcAudios.delete(a)
+  a.onerror = () => activeVolcAudios.delete(a)
+  await a.play()
+}
+
+/** 试听指定音色：合成并播放一句示例，失败抛错（供音色试听面板逐个试听） */
+export async function testVolcVoiceById(voiceId: string, text?: string): Promise<void> {
+  stopSpeak() // 试听前停掉正在进行的朗读，避免与比赛语音叠音
+  const url = await fetchVolcAudio(
+    text ?? 'Thank you judge. This is a test of the Doubao natural voice for We Beg to Differ.',
+    voiceId,
+  )
+  const a = new Audio(url)
+  activeVolcAudios.add(a)
+  a.onended = () => activeVolcAudios.delete(a)
+  a.onerror = () => activeVolcAudios.delete(a)
   await a.play()
 }
 
@@ -478,6 +513,21 @@ export async function testVolcVoice(): Promise<void> {
 
 // 防止 Chrome 对排队中的 utterance 垃圾回收导致事件丢失
 let queueRegistry: SpeechSynthesisUtterance[] = []
+
+/**
+ * POI 应答打断：setInterruptAfterCurrent 设置回调后，当前正在播的「这一句」
+ * （浏览器 TTS 的当前 utterance / 真人语音的当前句块）播完立即停止整段朗读并执行回调——
+ * 用于「对方接受 POI：说完当前这一句后暂停作答」，答完再从断点续讲。
+ */
+let interruptAfterCurrentFn: (() => void) | null = null
+export function setInterruptAfterCurrent(fn: (() => void) | null) {
+  interruptAfterCurrentFn = fn
+}
+function fireInterruptAfterCurrent() {
+  const fn = interruptAfterCurrentFn
+  interruptAfterCurrentFn = null
+  fn?.()
+}
 
 export interface SpeakQueueOpts {
   pace?: number
@@ -518,11 +568,15 @@ export function queueChunks(chunks: string[], bases: number[], opts: SpeakQueueO
       const base = bases[i] ?? 0
       u.onboundary = e => { if (typeof e.charIndex === 'number') cb(base + e.charIndex) }
     }
-    if (i === chunks.length - 1 && opts.onEnd) {
-      const cb = opts.onEnd
-      u.onend = () => cb()
-      u.onerror = () => cb()
+    let ended = false
+    const endCb = () => {
+      if (ended) return
+      ended = true
+      if (i === chunks.length - 1 && opts.onEnd) opts.onEnd()
+      fireInterruptAfterCurrent() // POI：当前句播完即停
     }
+    u.onend = endCb
+    u.onerror = endCb
     queueRegistry.push(u)
     window.speechSynthesis.speak(u)
   })
@@ -547,6 +601,18 @@ export function getSpeechRate(): number { return globalRate }
 export function setSpeechRate(r: number) {
   globalRate = Math.max(0.7, Math.min(2.2, r))
   try { localStorage.setItem(RATE_KEY, String(globalRate)) } catch { /* ignore */ }
+}
+
+/* POI 应答接受率：我方发起 POI 时，对方按此概率决定接受（接受则说完当前句暂停作答，答完续讲；拒绝则继续发言） */
+const POI_ACCEPT_KEY = 'wbd-poi-accept-rate'
+export function loadPoiAcceptRate(): number {
+  try {
+    const v = parseFloat(localStorage.getItem(POI_ACCEPT_KEY) ?? '0.3')
+    return v >= 0 && v <= 1 ? v : 0.3
+  } catch { return 0.3 }
+}
+export function savePoiAcceptRate(r: number) {
+  try { localStorage.setItem(POI_ACCEPT_KEY, String(Math.max(0, Math.min(1, r)))) } catch { /* ignore */ }
 }
 
 const TTS_KEY = 'debate-tts-enabled'

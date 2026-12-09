@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { beep, fmt, useCountdown } from '../hooks/useCountdown'
 import { answerPoi, extensionParagraph, generatePoi, generateSpeech, targetedPoi } from '../engine/debaters'
-import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost } from '../engine/speech'
+import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate } from '../engine/speech'
 import { TimerRing, SpeakerAvatar } from '../components/arena'
 import { ZhToggle, ZhText, useShowZh } from '../components/Bilingual'
 import { MicButton } from '../components/MicButton'
@@ -39,6 +39,14 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const [poiInput, setPoiInput] = useState('')
   const [poiAnswer, setPoiAnswer] = useState('')
   const [poiSrc, setPoiSrc] = useState<'llm' | 'builtin'>('builtin')
+  // 我方发起 POI 的新流程：对方按接受率决定接不接受——
+  // 拒绝 → 显示拒绝提示、对方继续发言；接受 → 对方说完当前这一句后暂停作答，答完我从断点续讲
+  const [poiPending, setPoiPending] = useState(false) // 对方已接受 POI：说话人暂停待答状态
+  const poiPendingRef = useRef(false) // 同步镜像：打断回调在异步流程中触发，需读最新状态避免竞态
+  const [poiDeclinedNote, setPoiDeclinedNote] = useState('') // 对方拒绝 POI 的提示（自动消失）
+  const [lastPoiQuestion, setLastPoiQuestion] = useState('') // 最近一次我方 POI 的问题文本（应答面板展示）
+  const poiCutRef = useRef(0) // POI 打断时「当前这一句」说完的全文位置（续讲断点）
+  const revealedRef = useRef(0)
   // POI 20 秒硬限制：提问与应答各 20 秒，超时主席敲桌打断（还原真实规则）
   const [poiClock, setPoiClock] = useState<number | null>(null)
   const [poiCutNote, setPoiCutNote] = useState('')
@@ -111,12 +119,46 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   // 分句朗读：长文本一次性交给 TTS 会卡顿/重复，切成短句后整批排入语音队列（播客式连续语流）
   const chunksRef = useRef<string[]>([])
   const chunkBaseRef = useRef<number[]>([])
+  // 朗读跟读高亮：按句切分全文，revealed 落在哪句就高亮哪句，并自动轻滚动跟随（免去手动找位置）
+  const sentenceElsRef = useRef<Array<HTMLElement | null>>([])
+  const sentenceHolderRef = useRef<HTMLParagraphElement | null>(null)
+  const volcSyncedAtRef = useRef(0) // 最近一次真人语音播放进度回调时间戳：新鲜时时间兜底不得抢跑
 
   const [revealed, setRevealed] = useState(0)
+  revealedRef.current = revealed // 每次渲染同步镜像，供 POI 打断回调读取最新呈现位置
+  poiPendingRef.current = poiPending // 同步镜像：setPoiPending 后下一次渲染即同步，回调不会读到过期值
   fullTextRef.current = fullText // 每次渲染同步镜像，供续讲回调读取最新全文
   const [reviewIdx, setReviewIdx] = useState<number | null>(null) // 单击已完成的环节，回头复看该轮发言全文
   // 真实计时：仿真选手的发言语音严格走满赛制规定时长（BP 7 分钟就是真实 7 分钟），
   // 但文字一次性完整呈现——你可以不等语音直接读完全文，用「快进 ⏩」跳过朗读，大幅节省时间
+
+  // 跟读高亮：按句切分全文（记录每句起始字符位置），revealed 落在哪句就高亮哪句
+  const speechSentences = useMemo(() => {
+    const out: Array<{ text: string; start: number }> = []
+    const re = /[^.!?\n]+[.!?]+["'”’)\]]*\s*|[^.!?]+$/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(fullText))) out.push({ text: m[0], start: m.index })
+    return out
+  }, [fullText])
+  const currentSentence = useMemo(() => {
+    let i = -1
+    for (let k = 0; k < speechSentences.length; k++) {
+      if (speechSentences[k].start < revealed) i = k
+      else break
+    }
+    return i
+  }, [speechSentences, revealed])
+  useEffect(() => {
+    const el = sentenceElsRef.current[currentSentence]
+    if (!el) return
+    const holder = sentenceHolderRef.current
+    if (!holder) return
+    // 仅在当前句未完整可见时滚动（block:nearest），已可见则不打扰；尊重用户手动滚动
+    const elRect = el.getBoundingClientRect()
+    const hRect = holder.getBoundingClientRect()
+    const fullyVisible = elRect.top >= hRect.top && elRect.bottom <= hRect.bottom
+    if (!fullyVisible) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [currentSentence])
 
   // 进入新 slot 时重置
   useEffect(() => {
@@ -130,6 +172,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setRevealed(0)
     setFullText('')
     fullTextRef.current = ''
+    setAiSpeech(null) // 作废上一环节的稿件：新稿生成期间（LLM 数秒）不得让自动开讲/朗读读到旧稿
     chunksRef.current = []
     chunkBaseRef.current = []
     ttsToken.current += 1
@@ -144,6 +187,11 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setAskingPoi(false)
     setPoiInput('')
     setPoiAnswer('')
+    setPoiPending(false)
+    poiPendingRef.current = false
+    setPoiDeclinedNote('')
+    setInterruptAfterCurrent(null)
+    poiCutRef.current = 0
     setCxLog([])
     firedOffers.current = new Set()
     bellFlags.current = new Set()
@@ -167,11 +215,12 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiSpeech, sub])
 
-  // AI 发言文字呈现：浏览器支持词边界事件时由语音驱动（字幕与发音严格同步）；
-  // 否则按真实时间匀速兜底
+  // AI 发言文字呈现：浏览器 TTS 由词边界事件驱动、真人语音由播放进度回调驱动（均与发音严格同步）；
+  // 两者都不可用时，才按真实时间匀速兜底
   useEffect(() => {
     if (!aiSpeech || sub !== 'speaking') return
     if (ttsOn && boundaryActiveRef.current) return
+    if (ttsOn && Date.now() - volcSyncedAtRef.current < 2000) return // 真人语音进度新鲜：时间估算会超前，禁止抢跑
     const total = fullText.length
     if (!total) return
     const target = Math.min(total, Math.floor(total * Math.min(1, cd.elapsed / (slot.durationSec * 0.92))))
@@ -233,11 +282,18 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       },
       onEnd: () => { if (ttsToken.current === tk) extendRef.current() },
     })
-    // 已配置豆包真人语音：优先走真人语音（无字词边界事件，字幕由时间兜底推进，全文本就可见）；
+    // 已配置豆包真人语音：优先走真人语音——播放进度回调精确同步字幕（真人语音无字词边界事件，
+    // 时间线性估算会越跑越快对不上语音，必须按 audio.currentTime/duration 插值对齐）；
     // 首句合成失败（凭证错误/代理不可达）自动回退浏览器 TTS，比赛中不断线
     if (volcReady()) {
-      const started = volcSpeakChunks(chunks, {
+      volcSyncedAtRef.current = 0 // 新链启动：清掉旧进度时间戳，时间兜底让位给播放进度
+      const started = volcSpeakChunks(chunks, bases, {
         voice: speaker?.voice,
+        onProgress: pos => {
+          if (ttsToken.current !== tk) return
+          volcSyncedAtRef.current = Date.now()
+          setRevealed(pos) // 直接对齐播放位置（允许回拉，修正时间估算的超前漂移）
+        },
         onEnd: () => { if (ttsToken.current === tk) extendRef.current() },
         onFail: () => { if (ttsToken.current === tk) fireBrowser() },
       })
@@ -320,9 +376,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     })
   }, [cd.elapsed, isUserTurn, sub, activeOffer, ttsOn])
 
-  // POI 20 秒硬限制倒计时：提问（askingPoi）或应答（offerAnswered）进行中启动
+  // POI 20 秒硬限制倒计时：提问（askingPoi）或应答（offerAnswered / poiPending 我方 POI 应答）进行中启动
   useEffect(() => {
-    if (!askingPoi && !offerAnswered) { setPoiClock(null); return }
+    if (!askingPoi && !offerAnswered && !poiPending) { setPoiClock(null); return }
     setPoiClock(20)
     const t = window.setInterval(() => {
       setPoiClock(c => {
@@ -334,6 +390,14 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
             setAskingPoi(false)
             setPoiInput('')
             setPoiCutNote('⏱ 主席敲桌：POI 超过 20 秒，提问被打断！真实赛场上会被直接叫停——下次压缩成一句话。')
+          } else if (poiPending) {
+            // 我方 POI 应答超时：视为已回应，直接从断点续讲
+            poiPendingRef.current = false
+            setInterruptAfterCurrent(null)
+            setPoiAccepted(c2 => c2 + 1)
+            setPoiPending(false)
+            setPoiAnswer('')
+            resumeAfterPoi()
           } else {
             setPoiAccepted(c2 => c2 + 1)
             setActiveOffer(null)
@@ -347,7 +411,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       })
     }, 1000)
     return () => window.clearInterval(t)
-  }, [askingPoi, offerAnswered])
+  }, [askingPoi, offerAnswered, poiPending])
 
   // prepbreak 结束自动推进
   useEffect(() => {
@@ -638,8 +702,15 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                   </div>
                 )}
                 <div className="rounded-lg bg-background/60 p-4">
-                  <p className="whitespace-pre-wrap font-en-display text-[15px] leading-relaxed text-foreground/90">
-                    {fullText}
+                  <p ref={sentenceHolderRef} className="max-h-[46vh] whitespace-pre-wrap overflow-y-auto pr-2 font-en-display text-[15px] leading-relaxed text-foreground/90">
+                    {sub === 'speaking' && speechSentences.length ? speechSentences.map((s, i) => (
+                      <span key={i} ref={el => { sentenceElsRef.current[i] = el }}
+                        className={`transition-colors duration-300 ${i === currentSentence ? 'rounded-md bg-primary/20 text-foreground font-semibold shadow-sm' : ''}`}>
+                        {s.text}
+                      </span>
+                    )) : (
+                      <span className={sub === 'speaking' ? 'transition-colors' : ''}>{fullText}</span>
+                    )}
                   </p>
                 </div>
                 {showZh && aiSpeech.zhPoints.length > 0 && (
@@ -651,7 +722,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                   </div>
                 )}
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {canUserPoi && !askingPoi && !poiAnswer && (
+                  {canUserPoi && !askingPoi && !poiAnswer && !poiPending && (
                     <button onClick={() => setAskingPoi(true)} className="h-10 rounded-md border border-primary/60 bg-primary/10 px-4 text-sm font-semibold text-primary hover:bg-primary/20 cursor-pointer">🙋 提出 POI</button>
                   )}
                   {sub === 'speaking' && (
@@ -683,10 +754,23 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                     <span className="text-[11px] text-muted-foreground mb-1 flex items-center gap-2">
                       发言人回应你的 POI
                       {poiSrc === 'llm' && <span className="rounded bg-emerald-500/15 border border-emerald-500/40 px-1.5 py-0.5 text-[10px] text-emerald-300">🌐 在线 AI 生成</span>}
+                      {poiPending && poiClock !== null && (
+                        <span className={`rounded-full px-2 py-0.5 font-display text-[11px] font-bold tabular-nums ${poiClock <= 5 ? 'bg-red-500/20 text-red-300 animate-pulse' : 'bg-amber-400/15 text-amber-300'}`}>⏱ {poiClock}s</span>
+                      )}
                     </span>
+                    {poiPending && lastPoiQuestion && (
+                      <p className="font-en-display text-xs italic text-muted-foreground">你的提问：“{lastPoiQuestion}”</p>
+                    )}
                     {poiAnswer}
                     <ZhText en={poiAnswer} className="mt-1.5 border-t border-border/60 pt-1.5" />
+                    {poiPending && (
+                      <button onClick={confirmPoiAnswered}
+                        className="mt-2 h-9 rounded-md bg-emerald-600 px-4 text-xs font-bold text-white cursor-pointer">我已口头回应 ✓ 继续发言</button>
+                    )}
                   </div>
+                )}
+                {poiDeclinedNote && (
+                  <div className="mt-3 rounded-md border border-sky-400/40 bg-sky-400/10 p-2.5 text-xs text-sky-200">{poiDeclinedNote}</div>
                 )}
               </div>
             )}
@@ -829,6 +913,25 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     </div>
   )
 
+  /**
+   * POI 应答结束后从断点续讲：POI 占用了发言时间，略微加快语速补时，
+   * 保证在原定时间内说完同样的发言内容（还原真实赛场节奏）
+   */
+  function resumeAfterPoi() {
+    if (finishingRef.current || sub !== 'speaking') return
+    const cut = poiCutRef.current
+    if (cut <= 0 || fullText.length <= cut) return
+    const leftChars = fullText.length - cut
+    const baseRate = paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()
+    if (cd.remain > 10 && leftChars > 0) {
+      const needPerSec = leftChars / Math.max(1, cd.remain - 4)
+      const boost = needPerSec / (13.3 * baseRate)
+      setTempRateBoost(boost > 1.08 ? boost : 1)
+    }
+    rebuildChunks(fullText, cut)
+    speakQueued(chunksRef.current, chunkBaseRef.current, false)
+  }
+
   async function submitPoi() {
     const q = poiInput.trim()
     if (!q) return
@@ -836,7 +939,27 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setUserQuestions(prev => [...prev, q])
     setAskingPoi(false)
     setPoiInput('')
-    setPoiAnswer('（对方正在组织语言，马上回应你的 POI…）')
+    setPoiDeclinedNote('')
+    setLastPoiQuestion(q)
+    setPoiAnswer('')
+    // 对方按「POI 接受率」决定接不接受：拒绝 → 继续发言不受影响；接受 → 说完当前这一句后暂停作答
+    const accepted = Math.random() < loadPoiAcceptRate()
+    if (!accepted) {
+      setPoiDeclinedNote(`🙅 ${speaker?.name ?? '对方辩手'} 摆手拒绝了你的 POI：“${q}”——对方不受影响，继续发言。`)
+      window.setTimeout(() => setPoiDeclinedNote(''), 6000)
+      return
+    }
+    // 接受：先说完当前这一句再暂停（打断点 = 当前句播完的位置），然后对方作答，答完我从断点续讲
+    setPoiPending(true)
+    poiPendingRef.current = true
+    setPoiAnswer('（对方接受 POI，正在组织应答…）')
+    if (aiSpeech && sub === 'speaking') {
+      setInterruptAfterCurrent(() => {
+        if (!poiPendingRef.current) return // 用户已确认应答并续讲，勿再打断
+        poiCutRef.current = revealedRef.current
+        stopSpeak()
+      })
+    }
     // 在线 AI：根据辩题、被质询方的 Case 与问题实时生成应答；失败回退内置应答
     const cfg = loadLlmConfig()
     let a: string
@@ -853,33 +976,17 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     }
     setPoiSrc(src)
     setPoiAnswer(a)
-    if (!ttsOn) return
-    if (aiSpeech && sub === 'speaking') {
-      // 发言人被打断 → 立即回答你的 POI → 答完从断点继续完成原本的整段发言
-      ttsToken.current += 1 // 作废原队列的回调
-      stopSpeak()
-      const cut = Math.max(0, fullText.lastIndexOf(' ', Math.max(0, revealed)))
-      speak(`Thank you. ${a}`, {
-        pace: speaker?.stats.pace ?? 70,
-        voice: speaker?.voice,
-        onEnd: () => {
-          if (finishingRef.current || sub !== 'speaking') return
-          // POI 占用了发言时间：计算剩余字数所需的补时语速，略微加快续讲，
-          // 保证在原定时间内说完同样的发言内容（还原真实赛场节奏）
-          const leftChars = Math.max(0, fullText.length - cut)
-          const baseRate = paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()
-          if (cd.remain > 10 && leftChars > 0) {
-            const needPerSec = leftChars / Math.max(1, cd.remain - 4)
-            const boost = needPerSec / (13.3 * baseRate)
-            setTempRateBoost(boost > 1.08 ? boost : 1)
-          }
-          rebuildChunks(fullText, cut)
-          speakQueued(chunksRef.current, chunkBaseRef.current, false)
-        },
-      })
-    } else {
-      speak(a, { pace: speaker?.stats.pace ?? 70, voice: speaker?.voice })
-    }
+    if (ttsOn) speak(`Thank you. ${a}`, { pace: speaker?.stats.pace ?? 70, voice: speaker?.voice })
+  }
+
+  /** 我确认对方已答完 POI → 计数并从断点续讲 */
+  function confirmPoiAnswered() {
+    poiPendingRef.current = false
+    setInterruptAfterCurrent(null) // 清除打断钩子：防止稍后到达的回调误停续讲语音
+    setPoiAccepted(c => c + 1)
+    setPoiPending(false)
+    setPoiAnswer('')
+    resumeAfterPoi()
   }
 }
 

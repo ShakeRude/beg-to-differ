@@ -1,4 +1,5 @@
 import type { CaseFile, Debater, FormatDef, PanelVote, Side, SpeechRecord, SpeakerScore, TeamResult, Verdict } from './types'
+import type { LlmSpeechScore } from './llm'
 import { snippetOf } from './debaters'
 
 let seed = 7
@@ -314,6 +315,117 @@ export function adjudicate(input: EvalInput, panel?: PanelJudge[]): Verdict {
   }
 }
 
+/** 按裁判权重对新评分单重算个人分（WSDA 六项按 catW 映射，其余按类别序） */
+function rescoreWithWeights(scores: SpeakerScore[], w: number[], wsda: boolean): SpeakerScore[] {
+  return scores.map(ss => {
+    const cats = ss.categories.map((c, ci) => {
+      const m = wsda ? [w[0], w[0], w[0], w[2], w[1], w[2]][ci] ?? 1 : (w[ci] ?? 1)
+      return { label: c.label, max: c.max, score: Math.max(0, Math.min(c.max, Math.round(c.score * m * 2) / 2)) }
+    })
+    const total = wsda ? 18 + cats.reduce((a, c) => a + c.score, 0) : Math.round(cats.reduce((a, c) => a + c.score, 0) * 10) / 10
+    return { ...ss, categories: cats, total }
+  })
+}
+
+/**
+ * LLM 动态评分合并：用大模型对每段真实发言打出的分覆盖内置评分单，
+ * 重构个人分、队伍排名、胜负与裁判团票（裁判团按各裁判权重对新分重算，保留 2-1 分歧票语义）。
+ * 全部 LLM 评分失败时返回 null（调用方保留内置评分）。
+ */
+export function mergeLlmScores(base: Verdict, input: EvalInput, results: Array<LlmSpeechScore | null>, panel?: PanelJudge[]): Verdict | null {
+  if (!results.some(r => r)) return null
+  const { format, records } = input
+  const slotById = new Map(format.slots.map(sl => [sl.id, sl]))
+  const bySlot = new Map<string, LlmSpeechScore>()
+  results.forEach((r, i) => {
+    const rec = records[i]
+    if (r && rec && slotById.get(rec.slotId) && slotById.get(rec.slotId)!.kind !== 'prepbreak') bySlot.set(rec.slotId, r)
+  })
+  if (!bySlot.size) return null
+
+  const wsda = format.scoring === 'wsda'
+  const speakerScores: SpeakerScore[] = []
+  if (wsda) {
+    // WSDA 按持方聚合：各发言段 LLM 分取平均
+    for (const side of ['prop', 'opp'] as const) {
+      const baseEntry = base.speakerScores.find(s => s.speaker.side === side)
+      const scores = records.filter(r => r.speaker.side === side).map(r => bySlot.get(r.slotId)).filter((s): s is LlmSpeechScore => !!s)
+      if (!scores.length || !baseEntry) continue
+      const cats = baseEntry.categories.map((c, ci) => {
+        const vals = scores.map(s => s.categories[ci]?.score ?? 0)
+        return { label: c.label, max: c.max, score: Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 2) / 2 }
+      })
+      speakerScores.push({ ...baseEntry, categories: cats, total: 18 + cats.reduce((a, c) => a + c.score, 0), comment: scores[0].comment || baseEntry.comment })
+    }
+  } else {
+    for (const rec of records) {
+      const slot = slotById.get(rec.slotId)
+      if (!slot || slot.kind === 'prepbreak') continue
+      const baseEntry = base.speakerScores.find(s => s.slotLabel === slot.label && s.speaker.name === rec.speaker.name)
+      if (!baseEntry) continue
+      const llm = bySlot.get(rec.slotId)
+      speakerScores.push(llm
+        ? { ...baseEntry, categories: llm.categories, total: llm.total, comment: llm.comment || baseEntry.comment }
+        : baseEntry)
+    }
+  }
+  if (!speakerScores.length) return null
+
+  // 重新汇总队伍成绩与排名
+  const teamResults: TeamResult[] = []
+  if (format.scoring === 'bp') {
+    const rows = (['OG', 'OO', 'CG', 'CO'] as const).map(team => {
+      const scores = speakerScores.filter(ss => ss.speaker.team === team)
+      return { team, side: scores[0]?.speaker.side ?? 'prop', total: scores.reduce((a, b) => a + b.total, 0) }
+    })
+    rows.sort((a, b) => b.total - a.total)
+    rows.forEach((r, i) => teamResults.push({
+      team: r.team === 'OG' ? '正方一队 OG' : r.team === 'OO' ? '反方一队 OO' : r.team === 'CG' ? '正方二队 CG' : '反方二队 CO',
+      side: r.side as TeamResult['side'], rank: i + 1, total: Math.round(r.total * 10) / 10,
+      detail: `队内均分 ${(r.total / Math.max(1, speakerScores.filter(ss => ss.speaker.team === r.team).length)).toFixed(1)}`,
+    }))
+  } else {
+    for (const side of ['prop', 'opp'] as const) {
+      const scores = speakerScores.filter(ss => ss.speaker.side === side)
+      teamResults.push({ team: side === 'prop' ? '正方' : '反方', side, rank: 0, total: Math.round(scores.reduce((a, b) => a + b.total, 0) * 10) / 10, detail: `${scores.length} 次发言合计` })
+    }
+    teamResults.sort((a, b) => b.total - a.total)
+    teamResults.forEach((r, i) => (r.rank = i + 1))
+  }
+  const winnerTeam = teamResults[0]
+
+  // 裁判团票：按各裁判权重对新评分重算（保留分歧票语义）
+  let panelVotes: PanelVote[] | undefined = base.panel
+  if (panel && panel.length) {
+    panelVotes = panel.map(j => {
+      const bs = rescoreWithWeights(speakerScores, j.w, wsda)
+      const propT = bs.filter(s => s.speaker.side === 'prop').reduce((a, b) => a + b.total, 0)
+      const oppT = bs.filter(s => s.speaker.side === 'opp').reduce((a, b) => a + b.total, 0)
+      if (format.scoring === 'bp') {
+        const teams = (['OG', 'OO', 'CG', 'CO'] as const).map(t => ({ t, total: bs.filter(s => s.speaker.team === t).reduce((a, b) => a + b.total, 0) }))
+        teams.sort((a, b) => b.total - a.total)
+        const wt = teams[0].t
+        return {
+          judge: j.name, style: j.style,
+          winnerTeam: wt === 'OG' ? '正方一队 OG' : wt === 'OO' ? '反方一队 OO' : wt === 'CG' ? '正方二队 CG' : '反方二队 CO',
+          propTotal: propT, oppTotal: oppT,
+        }
+      }
+      return { judge: j.name, style: j.style, winnerTeam: propT >= oppT ? '正方' : '反方', propTotal: propT, oppTotal: oppT }
+    })
+  }
+
+  return {
+    ...base,
+    speakerScores: speakerScores.sort((a, b) => b.total - a.total),
+    teamResults,
+    winner: winnerTeam.team,
+    winnerSide: winnerTeam.side,
+    panel: panelVotes,
+    aiScored: true,
+  }
+}
+
 /** 裁判团个人分取三张评分单的平均 */
 function averageScores(list: SpeakerScore[][]): SpeakerScore[] {
   const byKey = new Map<string, SpeakerScore[]>()
@@ -411,10 +523,28 @@ function userMomentNotes(format: FormatDef, records: SpeechRecord[]): { zh: stri
   return { zh: zh.join(''), en: en.join(' ') }
 }
 
+/** 从真实发言记录提取各方「实际论证主线」：取立论/驳论/小结环节的中文要点摘要（场上真正说出来的），无要点时回退发言文本首句——杜绝 RFD 引用赛前计划稿而与场上发言脱节 */
+function actualClashLine(format: FormatDef, records: SpeechRecord[], side: Side): string {
+  const slotById = new Map(format.slots.map(sl => [sl.id, sl]))
+  const recs = records.filter(r => {
+    const sl = slotById.get(r.slotId)
+    return r.speaker.side === side && sl && (sl.kind === 'constructive' || sl.kind === 'rebuttal' || sl.kind === 'summary')
+  })
+  if (!recs.length) return ''
+  const zh = recs.flatMap(r => r.zhPoints ?? []).filter(p => p.trim().length >= 4)
+  if (zh.length) return zh.slice(0, 3).join('；')
+  const first = recs.find(r => !r.isUser) ?? recs[0]
+  const text = (first.userNotes?.trim() || first.text.trim())
+  return snippetOf(text, 60)
+}
+
 function buildRfd(format: FormatDef, motion: string, propCase: CaseFile, oppCase: CaseFile, winner: TeamResult, teamResults: TeamResult[], records: SpeechRecord[] = []): string {
   const parts: string[] = []
+  // 交锋依据：优先引用场上实际论证主线（真实发言要点），无记录时回退赛前 Case 计划
+  const propLine = actualClashLine(format, records, 'prop') || propCase.args[0]?.claim || ''
+  const oppLine = actualClashLine(format, records, 'opp') || oppCase.args[0]?.claim || ''
   if (format.scoring === 'bp') {
-    parts.push(`本场辩题为「${motion}」。四支队伍的核心分歧集中在：${propCase.args[0] ? `正方主张${propCase.args[0].claim}（${propCase.args[0].zh}）` : ''}，而反方以${oppCase.args[0] ? `「${oppCase.args[0].claim}」（${oppCase.args[0].zh}）` : ''}予以回应。`)
+    parts.push(`本场辩题为「${motion}」。四支队伍的核心分歧集中在：${propLine ? `正方主张${propLine}` : ''}，而反方以${oppLine ? `「${oppLine}」` : ''}予以回应。`)
     parts.push(`排名决定理由：第一名 ${winner.team} 在内容（Matter）上提供了最完整的因果链，在策略（Method）上准确完成了角色任务${winner.team.includes('C') ? '，其延伸论点与上院方向一致且明显更深入' : ''}。`)
     const r2 = teamResults[1]
     parts.push(`${r2.team} 屈居第二，主要差距在权衡比较：他们证明了自己的论点成立，但没有充分说明为什么自己的交锋点比对手更重要。`)
@@ -422,7 +552,7 @@ function buildRfd(format: FormatDef, motion: string, propCase: CaseFile, oppCase
     parts.push(`${last.team} 排名末位：论点停留在断言层面，缺少“为什么会发生、影响谁、为什么更重要”的机制展开，POI 应对也偏被动。`)
   } else {
     parts.push(`本场辩题为「${motion}」。裁判将全场归纳为 ${Math.min(2, propCase.args.length) + 1} 个主要交锋点。`)
-    parts.push(`交锋点一：${propCase.args[0]?.zh ?? '核心立论'}。正方主张 ${propCase.args[0]?.claim}；反方回应 ${oppCase.args[0]?.claim}。裁判认为，${winner.side === 'prop' ? '正方的机制链条更完整，从行为变化推到了最终影响，而反方的回应停留在断言层面' : '反方成功切断了正方的因果链——正方未能证明其机制在现实中成立，而反方给出了具体的受损人群与代价'}。`)
+    parts.push(`交锋点一：${propCase.args[0]?.zh ?? '核心立论'}。正方实际论证 ${propLine || (propCase.args[0]?.claim ?? '（无记录）')}；反方实际回应 ${oppLine || (oppCase.args[0]?.claim ?? '（无记录）')}。裁判认为，${winner.side === 'prop' ? '正方的机制链条更完整，从行为变化推到了最终影响，而反方的回应停留在断言层面' : '反方成功切断了正方的因果链——正方未能证明其机制在现实中成立，而反方给出了具体的受损人群与代价'}。`)
     if (propCase.args[1]) {
       parts.push(`交锋点二：${propCase.args[1].zh}。这一点的争夺更为接近。最终${winner.side === 'prop' ? '正方在影响比较（weighing）上胜出：受影响人群更广、后果更不可逆' : '反方证明：即便正方赢下这一点，其影响也小于反方所强调的代价'}。`)
     }
@@ -437,18 +567,33 @@ function buildRfd(format: FormatDef, motion: string, propCase: CaseFile, oppCase
   return parts.join('\n\n')
 }
 
+/** 英文版：从真实发言记录提取各方实际论证主线（英文发言文本首段），无记录时回退赛前 Case 计划 */
+function actualClashLineEn(format: FormatDef, records: SpeechRecord[], side: Side): string {
+  const slotById = new Map(format.slots.map(sl => [sl.id, sl]))
+  const recs = records.filter(r => {
+    const sl = slotById.get(r.slotId)
+    return r.speaker.side === side && sl && (sl.kind === 'constructive' || sl.kind === 'rebuttal' || sl.kind === 'summary') && !r.isUser
+  })
+  if (!recs.length) return ''
+  const text = (recs[0].text ?? '').trim()
+  return text ? snippetOf(text, 90) : ''
+}
+
 /** 英文版 RFD：供裁判语音宣读 */
 function buildRfdEn(format: FormatDef, motion: string, propCase: CaseFile, oppCase: CaseFile, winner: TeamResult, teamResults: TeamResult[], records: SpeechRecord[] = []): string {
   const parts: string[] = []
   const winSideWord = winner.side === 'prop' ? 'the proposition' : 'the opposition'
+  // 交锋依据：优先引用场上实际论证主线（真实发言），无记录时回退赛前 Case 计划
+  const propLine = actualClashLineEn(format, records, 'prop') || propCase.args[0]?.claim || ''
+  const oppLine = actualClashLineEn(format, records, 'opp') || oppCase.args[0]?.claim || ''
   if (format.scoring === 'bp') {
     parts.push(`The motion before the house was: "${motion}". After careful deliberation, first place goes to ${winner.team}.`)
-    parts.push(`This debate turned on a clear divide: the government benches argued that ${propCase.args[0]?.claim ?? ''}, while the opposition answered that ${oppCase.args[0]?.claim ?? ''}. ${winner.team} provided the most complete causal chain on Matter, and fulfilled its role duty most precisely on Method.`)
+    parts.push(`This debate turned on a clear divide: the government benches argued that ${propLine}, while the opposition answered that ${oppLine}. ${winner.team} provided the most complete causal chain on Matter, and fulfilled its role duty most precisely on Method.`)
     const last = teamResults[3]
     parts.push(`${last.team} takes fourth place: their arguments remained assertions without mechanism — they never told us why their claims happen, whom they affect, or why they matter more.`)
   } else {
     parts.push(`The motion before us today was: "${motion}".`)
-    parts.push(`I have boiled this debate down to ${Math.min(2, propCase.args.length) + 1} major clashes. On the first clash — ${propCase.args[0]?.zh ?? 'the core case'} — the proposition claimed that ${propCase.args[0]?.claim ?? ''}, and the opposition answered that ${oppCase.args[0]?.claim ?? ''}.`)
+    parts.push(`I have boiled this debate down to ${Math.min(2, propCase.args.length) + 1} major clashes. On the first clash — ${propCase.args[0]?.zh ?? 'the core case'} — the proposition argued that ${propLine || propCase.args[0]?.claim || '(nothing of substance was given)'}, and the opposition answered that ${oppLine || oppCase.args[0]?.claim || '(nothing of substance was given)'}.`)
     parts.push(`${winner.side === 'prop'
       ? 'On that clash, the proposition wins: their mechanism runs from changed incentives to changed behavior to final impact, while the opposition never got past assertion.'
       : 'On that clash, the opposition wins: they cut the causal chain — the proposition never proved their mechanism operates in the real world, while the opposition showed exactly who bears the cost.'}`)

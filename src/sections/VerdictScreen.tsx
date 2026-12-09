@@ -82,7 +82,12 @@ export default function VerdictScreen({ format, motion, verdict, judgeName, user
 
       {/* Ballot 评分明细 */}
       <section className="mt-6">
-        <h3 className="font-display text-lg font-bold text-primary">评分单 Ballot</h3>
+        <div className="flex items-center gap-2">
+          <h3 className="font-display text-lg font-bold text-primary">评分单 Ballot</h3>
+          {verdict.aiScored && (
+            <span className="rounded-full border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">🤖 AI 裁判基于场上发言动态评分</span>
+          )}
+        </div>
         <div className="mt-3 overflow-x-auto rounded-lg border border-border">
           <table className="w-full min-w-[560px] text-sm">
             <thead>

@@ -46,6 +46,35 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
     return list[Math.floor(Math.random() * list.length)].text
   })
   const [customMotion, setCustomMotion] = useState('')
+  // 自定义辩题历史：最近用过的辩题存本机（最多 12 条，去重、最新在前），重开设置页点选即用
+  const CUSTOM_MOTION_KEY = 'wbd-custom-motions'
+  const [customHistory, setCustomHistory] = useState<string[]>(() => {
+    try {
+      const arr = JSON.parse(localStorage.getItem(CUSTOM_MOTION_KEY) ?? '[]')
+      return Array.isArray(arr) ? arr.filter(m => typeof m === 'string' && m.trim()) : []
+    } catch { return [] }
+  })
+  const persistHistory = (list: string[]) => {
+    try { localStorage.setItem(CUSTOM_MOTION_KEY, JSON.stringify(list)) } catch { /* ignore */ }
+  }
+  // 注意：副作用必须同步执行、不能写进 setState 的 updater 里——
+  // 点「开始」后 SetupScreen 会在同一批次渲染中卸载，updater 永不执行，localStorage 就不会被写入
+  const pushCustomMotion = (m: string) => {
+    const t = m.trim()
+    if (!t) return
+    const next = [t, ...customHistory.filter(x => x !== t)].slice(0, 12)
+    persistHistory(next)
+    setCustomHistory(next)
+  }
+  const removeCustomMotion = (m: string) => {
+    const next = customHistory.filter(x => x !== m)
+    persistHistory(next)
+    setCustomHistory(next)
+  }
+  const clearCustomHistory = () => {
+    persistHistory([])
+    setCustomHistory([])
+  }
   const [themeFilter, setThemeFilter] = useState<string | undefined>(undefined)
   const [search, setSearch] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -158,10 +187,14 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
       <section className="mt-8">
         <h2 className="font-display text-lg font-bold text-primary">第二步 · 确定辩题 <span className="text-xs font-normal text-muted-foreground">（辩题库收录 {motions.length} 道本赛制真题，来自外研社杯 / WSDC / WSDA / NHSDLC 等官方赛题）</span></h2>
         <div className="mt-3 flex flex-wrap gap-2">
-          {([['random', '🎲 随机抽题'], ['pick', '📚 分类题库选题'], ['custom', '✏️ 自定义辩题']] as const).map(([m, label]) => (
-            <button key={m} onClick={() => setMode(m)}
+          {(['random', 'pick', 'custom'] as const).map(m => (
+            <button key={m} onClick={() => {
+              setMode(m)
+              // 切到自定义模式且输入框为空时，自动填入最近用过的辩题
+              if (m === 'custom' && !customMotion.trim() && customHistory.length) setCustomMotion(customHistory[0])
+            }}
               className={`h-10 rounded-md border px-4 text-sm transition cursor-pointer focus-visible:outline-2 focus-visible:outline-ring ${mode === m ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-card hover:border-primary/50'}`}>
-              {label}
+              {m === 'random' ? '🎲 随机抽题' : m === 'pick' ? '📚 分类题库选题' : '✏️ 自定义辩题'}
             </button>
           ))}
           {mode === 'random' && (
@@ -202,8 +235,36 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
           </div>
         )}
         {mode === 'custom' && (
-          <input value={customMotion} onChange={e => setCustomMotion(e.target.value)} placeholder="输入英文辩题，如 THW ban junk food in schools"
-            className="mt-2 h-11 w-full rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
+          <>
+            <input value={customMotion} onChange={e => setCustomMotion(e.target.value)} placeholder="输入英文辩题，如 THW ban junk food in schools"
+              className="mt-2 h-11 w-full rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
+            {/* 历史面板始终显示：空态给出引导，避免「功能像不存在」的困惑 */}
+            <div className="mt-2.5 rounded-xl border border-border bg-card/60 p-3">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-muted-foreground">📋 最近用过的辩题（点选即填入）</p>
+                {customHistory.length > 0 && (
+                  <button onClick={clearCustomHistory} className="text-[11px] text-muted-foreground hover:text-red-300 cursor-pointer">清空历史</button>
+                )}
+              </div>
+              {customHistory.length > 0 ? (
+                <div className="mt-2 space-y-1">
+                  {customHistory.map(m => (
+                    <div key={m} className="group flex items-center gap-1.5 rounded-md border border-border/70 bg-background/50 px-2.5 py-1.5 hover:border-primary/40">
+                      <button onClick={() => setCustomMotion(m)} className="min-w-0 flex-1 text-left">
+                        <span className="font-en-display block text-sm font-semibold leading-snug">{m}</span>
+                      </button>
+                      <button onClick={() => removeCustomMotion(m)} title="删除这条"
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground opacity-0 transition group-hover:opacity-100 hover:text-red-300 cursor-pointer">✕</button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+                  还没有历史记录。用自定义辩题打完一场（点「开始」）后，这里会自动记下你用过的辩题，下次点选即用、不再重输。
+                </p>
+              )}
+            </div>
+          </>
         )}
         <p className="mt-3 rounded-md bg-secondary/60 px-3 py-2 text-sm">
           本场辩题：<span className="font-en-display font-semibold text-primary">{effectiveMotion || '（尚未输入）'}</span>
@@ -397,7 +458,10 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
             className="mt-1 block h-11 w-48 rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
         </div>
         <button disabled={!valid}
-          onClick={() => onStart({ formatId, motion: effectiveMotion, level, userSlotIds: userSlots, userName: userName || '我', coach, panel, intel, incomingPoi, picks })}
+          onClick={() => {
+            if (mode === 'custom') pushCustomMotion(effectiveMotion)
+            onStart({ formatId, motion: effectiveMotion, level, userSlotIds: userSlots, userName: userName || '我', coach, panel, intel, incomingPoi, picks })
+          }}
           className="h-12 rounded-lg bg-primary px-8 font-display text-base font-bold text-primary-foreground transition hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer focus-visible:outline-2 focus-visible:outline-ring">
           {coach ? '公布辩题，先上赛前辅导 →' : '公布辩题，开始 15 分钟准备 →'}
         </button>

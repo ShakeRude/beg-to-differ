@@ -165,6 +165,8 @@ export interface Verdict {
   weaknesses: Array<'time' | 'poi' | 'mechanism' | 'notes'>
   /** 裁判团模式：每位裁判的投票（可能出现 2-1 分歧票） */
   panel?: PanelVote[]
+  /** 本场评分由 LLM 裁判基于真实发言动态打出（未标记 = 内置规则评分） */
+  aiScored?: boolean
 }
 
 export interface PanelVote {
