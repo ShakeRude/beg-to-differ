@@ -25,6 +25,7 @@ export default function App() {
   const [deltas, setDeltas] = useState<Map<string, number> | undefined>(undefined)
   const [standings, setStandings] = useState<Standing[]>([])
   const [motionHistory, setMotionHistory] = useState<MatchRecord[]>([])
+  const [matchRecords, setMatchRecords] = useState<SpeechRecord[]>([]) // 本场发言记录（判决页发言回顾）
   const [userWon, setUserWon] = useState(false)
   const [sessionKey, setSessionKey] = useState(0)
 
@@ -47,7 +48,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config, sessionKey])
 
-  const start = (c: GameConfig) => { setConfig(c); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setPhase(c.coach ? 'coach' : 'prep') }
+  const start = (c: GameConfig) => { setConfig(c); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setMatchRecords([]); setPhase(c.coach ? 'coach' : 'prep') }
 
   // LLM 裁判逐段发言动态评分：内置评分先出（保证永有结果），在线 AI 启用时对每段真实发言打分，
   // 覆盖内置分——评分依据是场上说了什么，而不是赛前预制的规则系数
@@ -119,6 +120,7 @@ export default function App() {
       weaknesses: v.weaknesses,
     })
     setMotionHistory(recordsForMotion(config.motion, rec.id))
+    setMatchRecords(records)
 
     setVerdict(v)
     setPhase('verdict')
@@ -129,7 +131,7 @@ export default function App() {
         .catch(() => { /* 回退内置 RFD */ })
     }
   }
-  const restart = () => { setConfig(null); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setSessionKey(k => k + 1); setPhase('setup') }
+  const restart = () => { setConfig(null); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setMatchRecords([]); setSessionKey(k => k + 1); setPhase('setup') }
 
   // 每日一题：确定性抽题 + 日期奇偶决定持方
   const daily = useMemo(() => {
@@ -243,6 +245,7 @@ export default function App() {
             standings={standings}
             deltas={deltas}
             history={motionHistory}
+            records={matchRecords}
             userWon={userWon}
             onRestart={restart}
           />

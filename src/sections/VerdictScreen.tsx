@@ -1,5 +1,5 @@
-import { useEffect } from 'react'
-import type { FormatDef, Verdict } from '../engine/types'
+import { useEffect, useMemo } from 'react'
+import type { FormatDef, SpeechRecord, Verdict } from '../engine/types'
 import type { Standing } from '../engine/leaderboard'
 import type { MatchRecord } from '../engine/history'
 import { speak, stopSpeak } from '../engine/speech'
@@ -16,15 +16,54 @@ interface Props {
   deltas?: Map<string, number>
   /** 同一辩题的历史对战记录（不含本场） */
   history: MatchRecord[]
+  /** 本场各环节的发言记录（发言回顾面板） */
+  records: SpeechRecord[]
   /** 用户本场是否获胜（BP 按队伍排名，其余按持方） */
   userWon: boolean
   onRestart: () => void
 }
 
-export default function VerdictScreen({ format, motion, verdict, judgeName, userName, standings, deltas, history, userWon, onRestart }: Props) {
+export default function VerdictScreen({ format, motion, verdict, judgeName, userName, standings, deltas, history, records, userWon, onRestart }: Props) {
   const userScores = verdict.speakerScores.filter(s => s.speaker.isUser)
   // 离开复盘页时停止宣读
   useEffect(() => () => stopSpeak(), [])
+  // 发言回顾：按环节切分全文，稿内「要点」（裁判评分依据的论证点）加粗高亮
+  const reviewSlots = useMemo(() => {
+    const slotById = new Map(format.slots.map(s => [s.id, s]))
+    return records
+      .filter(r => {
+        const sl = slotById.get(r.slotId)
+        return sl && sl.kind !== 'prepbreak' && (r.userNotes?.trim() || r.text).trim().length > 0
+      })
+      .map(r => {
+        const sl = slotById.get(r.slotId)!
+        const text = (r.userNotes?.trim() || r.text).trim()
+        const points = (r.zhPoints ?? []).filter(p => p.trim().length >= 4)
+        // 收集要点短语在全文中的出现位置 → 高亮区间
+        const ranges: Array<[number, number]> = []
+        for (const p of points) {
+          let from = 0
+          while (from < text.length) {
+            const at = text.indexOf(p, from)
+            if (at < 0) break
+            ranges.push([at, at + p.length])
+            from = at + p.length
+          }
+        }
+        ranges.sort((a, b) => a[0] - b[0])
+        // 按区间切分全文：普通段 + 加粗段
+        const segs: Array<{ text: string; bold: boolean }> = []
+        let cursor = 0
+        for (const [s, e] of ranges) {
+          if (s < cursor) continue // 重叠区间跳过
+          if (s > cursor) segs.push({ text: text.slice(cursor, s), bold: false })
+          segs.push({ text: text.slice(s, e), bold: true })
+          cursor = e
+        }
+        if (cursor < text.length) segs.push({ text: text.slice(cursor), bold: false })
+        return { slotLabel: sl.label, speakerName: r.speaker.name, isUser: !!r.speaker.isUser, usedSec: r.usedSec, segs: segs.length ? segs : [{ text, bold: false }] }
+      })
+  }, [records, format])
   return (
     <div className="mx-auto max-w-5xl px-4 pb-16">
       {/* 判决横幅 */}
@@ -120,6 +159,29 @@ export default function VerdictScreen({ format, motion, verdict, judgeName, user
           </table>
         </div>
       </section>
+
+      {/* 发言回顾：每个环节的稿子全文，稿内要点（裁判评分依据的论证点）加粗 */}
+      {reviewSlots.length > 0 && (
+        <section className="mt-6 rounded-xl border border-border bg-card p-5">
+          <h3 className="font-display text-lg font-bold text-primary">📜 全场发言回顾 <span className="text-xs font-normal text-muted-foreground">（每个环节的稿子全文；<span className="font-bold text-primary">加粗</span>的即裁判评分依据的论证要点）</span></h3>
+          <div className="mt-3 space-y-3">
+            {reviewSlots.map((rs, i) => (
+              <details key={i} open={rs.isUser} className="group rounded-lg border border-border bg-background/60">
+                <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm hover:border-primary/50">
+                  <span className="font-semibold">{rs.slotLabel}</span>
+                  <span className={rs.isUser ? 'text-primary font-bold' : 'text-muted-foreground'}>{rs.speakerName}{rs.isUser && '（你）'}</span>
+                  <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">用时 {Math.round(rs.usedSec)}s</span>
+                </summary>
+                <p className="mt-1 border-t border-border/60 px-3 pb-3 pt-2 font-en-display text-[13px] leading-relaxed text-foreground/90">
+                  {rs.segs.map((seg, si) => seg.bold
+                    ? <strong key={si} className="rounded bg-primary/15 px-0.5 text-foreground">{seg.text}</strong>
+                    : <span key={si}>{seg.text}</span>)}
+                </p>
+              </details>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* 积分榜 */}
       <section className="mt-6 rounded-xl border border-primary/50 bg-card p-5">

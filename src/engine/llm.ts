@@ -273,7 +273,7 @@ export async function llmCoachReact(cfg: LlmConfig, answer: string, stageQuestio
 }
 
 /** LLM 裁判逐段发言评分：按赛制评分标准对每段真实发言打分（内容质量/表达/策略），失败返回 null 由调用方回退内置评分 */
-export interface LlmSpeechScore { slotId: string; categories: Array<{ label: string; score: number; max: number }>; total: number; comment: string }
+export interface LlmSpeechScore { slotId: string; categories: Array<{ label: string; score: number; max: number; comment: string }>; total: number; comment: string }
 
 export async function llmScoreSpeech(cfg: LlmConfig, p: {
   formatId: string
@@ -311,21 +311,24 @@ export async function llmScoreSpeech(cfg: LlmConfig, p: {
     '- Strategy: time discipline, POI handling, role duty fulfilled.',
     `Speech text: "${p.speechText.slice(0, 1600)}"`,
     `Time used: ${Math.round(p.usedSec)}s of ${p.slot.durationSec}s; POIs accepted: ${p.poiAccepted}, offered: ${p.poiOffered}.`,
-    'Output ONLY strict JSON, no prose: {"categories":[{"label":"<name>","score":<number within 0-max>}...],"total":<sum, plus 18 base for WSDA>,"comment":"<one short judge comment in English>"}',
+    'Output ONLY strict JSON, no prose: {"categories":[{"label":"<name>","score":<number within 0-max>,"comment":"<one short English judge note on THIS category, quoting what the speech actually did>"}...],"total":<sum, plus 18 base for WSDA>,"comment":"<one overall comment in English>"}',
   ].join('\n')
   const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Score this speech now.' }], { maxTokens: 320, timeoutMs: 30000, temperature: 0.3 })
   try {
     const m = /\{[\s\S]*\}/.exec(raw)
     if (!m) return null
-    const data = JSON.parse(m[0]) as { categories?: Array<{ label: string; score: number }>; total?: number; comment?: string }
+    const data = JSON.parse(m[0]) as { categories?: Array<{ label: string; score: number; comment?: string }>; total?: number; comment?: string }
     if (!Array.isArray(data.categories) || !data.categories.length) return null
     const llmCats = data.categories
     const cats = criteria.map(c => {
       const hit = llmCats.find(x => x.label.toLowerCase().startsWith(c.label.toLowerCase().slice(0, 6)))
       const score = hit ? Math.max(0, Math.min(c.max, Number(hit.score) || 0)) : 0
-      return { label: c.label, score, max: c.max }
+      return { label: c.label, score, max: c.max, comment: String(hit?.comment ?? '').slice(0, 100) }
     })
-    const total = Math.round((cats.reduce((a, c) => a + c.score, 0) + base) * 10) / 10
+    // 总分由本地按类别求和（LLM 自行加总常与细目对不上）；WSDA 的 18 基准分仅在有实质发言时生效——
+    // 裁判各项判 0（没填要点/无内容）时总分不应白拿基准分
+    const hasSubstance = p.speechText.trim().length >= 40
+    const total = Math.round((cats.reduce((a, c) => a + c.score, 0) + (base && hasSubstance ? base : 0)) * 10) / 10
     return { slotId: p.slot.id, categories: cats, total, comment: String(data.comment ?? '').slice(0, 120) }
   } catch {
     return null

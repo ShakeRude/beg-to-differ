@@ -45,6 +45,10 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const poiPendingRef = useRef(false) // 同步镜像：打断回调在异步流程中触发，需读最新状态避免竞态
   const [poiDeclinedNote, setPoiDeclinedNote] = useState('') // 对方拒绝 POI 的提示（自动消失）
   const [lastPoiQuestion, setLastPoiQuestion] = useState('') // 最近一次我方 POI 的问题文本（应答面板展示）
+  // POI 发起冷却：每次发起后 15 秒内不能再提（真实赛场：发言人须答完上一问才能再被质询）
+  const [poiCooldown, setPoiCooldown] = useState(0) // 剩余冷却秒数
+  const poiCooldownRef = useRef<number | null>(null)
+  useEffect(() => () => { if (poiCooldownRef.current) window.clearInterval(poiCooldownRef.current) }, [])
   const poiCutRef = useRef(0) // POI 打断时「当前这一句」说完的全文位置（续讲断点）
   const revealedRef = useRef(0)
   // POI 20 秒硬限制：提问与应答各 20 秒，超时主席敲桌打断（还原真实规则）
@@ -55,6 +59,8 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const [ttsOn, setTtsOn] = useState(loadTtsEnabled())
   const [speechRate, setSpeechRateState] = useState(getSpeechRate())
   const manualRateRef = useRef(false) // 用户手动选过语速后不再自动匹配
+  // 动态语速：计时固定走、语速自适应剩余时间（默认 1.25，紧张加速/充裕放慢）；用户手动选档后退出自动控制
+  const [dynRate, setDynRate] = useState(1.25)
   const [liveTranscript, setLiveTranscript] = useState('')
   const [userQuestions, setUserQuestions] = useState<string[]>([])
   const voiceRef = useRef<SpeechSession | null>(null)
@@ -123,9 +129,11 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const sentenceElsRef = useRef<Array<HTMLElement | null>>([])
   const sentenceHolderRef = useRef<HTMLParagraphElement | null>(null)
   const volcSyncedAtRef = useRef(0) // 最近一次真人语音播放进度回调时间戳：新鲜时时间兜底不得抢跑
+  const cdElapsedRef = useRef(0) // 计时镜像：动态语速控制器读取最新已用时间
 
   const [revealed, setRevealed] = useState(0)
   revealedRef.current = revealed // 每次渲染同步镜像，供 POI 打断回调读取最新呈现位置
+  cdElapsedRef.current = cd.elapsed // 计时镜像：动态语速控制器读取最新已用时间
   poiPendingRef.current = poiPending // 同步镜像：setPoiPending 后下一次渲染即同步，回调不会读到过期值
   fullTextRef.current = fullText // 每次渲染同步镜像，供续讲回调读取最新全文
   const [reviewIdx, setReviewIdx] = useState<number | null>(null) // 单击已完成的环节，回头复看该轮发言全文
@@ -322,11 +330,41 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   useEffect(() => {
     if (aiSpeech && sub === 'speaking' && ttsOn) {
       rebuildChunks(aiSpeech.text, 0)
+      setSpeechRateState(dynRate) // 动态语速同步到全局倍率（speakQueued 内部读 getSpeechRate）
+      setSpeechRate(dynRate)
       speakQueued(chunksRef.current, chunkBaseRef.current, false)
     }
     if (sub !== 'speaking') stopSpeak()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sub, aiSpeech, ttsOn])
+
+  // 动态语速控制器：计时固定走（与发言速度解耦），语速随剩余时间自适应——
+  // 默认 1.25 倍起步（LLM 稿件普遍偏长，默认略快保证说满）；剩余时间紧张则按缺口加速（封顶 2 倍），
+  // 时间充裕则放慢（下限 0.85）。用户手动选过语速后退出自动控制。POI/提问中不介入。
+  useEffect(() => {
+    if (!aiSpeech || sub !== 'speaking' || isUserTurn || !ttsOn) return
+    if (manualRateRef.current || finishingRef.current) return
+    if (poiPending || askingPoi || activeOffer) return // POI 应答/提问中不调速
+    if (!chunksRef.current.length) return // 朗读尚未建立（等 TTS effect 先建块）
+    if (cd.remain > slot.durationSec || cd.remain <= 0) return
+    const total = fullText.length
+    if (!total || revealedRef.current >= total) return
+    // 需要达到的语速 = 剩余字符 ÷ 剩余时间 ÷ 标准语速字符率（13.3 字符/秒）
+    const needRate = (total - revealedRef.current) / Math.max(1, cd.remain - 3) / (13.3 * getSpeechRate())
+    let target = 1.25 // 默认 1.25 倍：LLM 稿件偏长，默认略快保证说满
+    if (needRate > 1.15) target = Math.min(2, needRate) // 时间紧张：按缺口加速（封顶 2 倍）
+    else if (needRate < 1.0) target = Math.max(1.0, needRate) // 时间充裕：放慢（下限 1.0，不低于标准语速）
+    if (Math.abs(target - dynRate) < 0.03) return // 已接近目标档，不动
+    setDynRate(target)
+    setSpeechRateState(target) // 🗣 按钮标签同步显示当前生效倍率
+    setTempRateBoost(1) // 复位补时 boost，让新倍率干净生效
+    // 语速即时生效：从当前进度处按新倍率续讲
+    stopSpeak()
+    const cut = Math.max(0, fullText.lastIndexOf(' ', revealedRef.current))
+    rebuildChunks(fullText, cut)
+    speakQueued(chunksRef.current, chunkBaseRef.current, false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cd.remain])
 
   // 卸载时停止一切语音
   useEffect(() => () => { stopSpeak(); voiceRef.current?.abort() }, [])
@@ -343,6 +381,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     const i = SPEECH_RATE_PRESETS.findIndex(p => Math.abs(p - speechRate) < 0.01)
     const next = SPEECH_RATE_PRESETS[(i + 1) % SPEECH_RATE_PRESETS.length]
     manualRateRef.current = true
+    setDynRate(next)
     setSpeechRateState(next)
     setSpeechRate(next)
     // 语速即时生效：若正在朗读，从当前进度处按新倍率继续；剩余时间由续讲机制说满
@@ -353,10 +392,11 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       speakQueued(chunksRef.current, chunkBaseRef.current, false)
     }
   }
-  const rateLabel = Math.abs(speechRate - 1) < 0.01 ? '语速：标准'
-    : Math.abs(speechRate - 1.5) < 0.01 ? '语速：快速 ×1.5'
-    : Math.abs(speechRate - 2) < 0.01 ? '语速：超快速 ×2.0'
-    : speechRate < 1 ? `语速：慢速 ×${speechRate.toFixed(2)}` : `语速：快速 ×${speechRate.toFixed(2)}`
+  const rateLabel = Math.abs(dynRate - 1) < 0.01 ? '语速：标准'
+    : Math.abs(dynRate - 1.25) < 0.01 ? '语速：×1.25 默认'
+    : Math.abs(dynRate - 1.5) < 0.01 ? '语速：快速 ×1.5'
+    : Math.abs(dynRate - 2) < 0.01 ? '语速：超快速 ×2.0'
+    : dynRate < 1 ? `语速：慢速 ×${dynRate.toFixed(2)}` : `语速：快速 ×${dynRate.toFixed(2)}`
 
   // 对方 AI 在用户发言时提出 POI
   const firedOffers = useRef<Set<number>>(new Set())
@@ -529,7 +569,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   }
 
   const poiWindowOpen = !!slot.poi && effElapsed >= slot.poi.startSec && effElapsed <= slot.poi.endSec
-  const canUserPoi = !isUserTurn && !!slot.poi && slot.side !== userSide && sub === 'speaking' && poiWindowOpen && format.id !== 'wsda'
+  const canUserPoi = !isUserTurn && !!slot.poi && slot.side !== userSide && sub === 'speaking' && poiWindowOpen && format.id !== 'wsda' && poiCooldown <= 0
 
   const userSlotIdxs = slots.map((s, i) => ({ s, i })).filter(x => debaters.find(d => d.slotId === x.s.id)?.isUser)
 
@@ -585,9 +625,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                   className={`rounded-full border px-2 py-0.5 text-[11px] cursor-pointer ${ttsOn ? 'border-primary/60 bg-primary/10 text-primary' : 'border-border text-muted-foreground'}`}>
                   {ttsOn ? '🔊 语音开' : '🔇 语音关'}
                 </button>
-                <button onClick={cycleRate} title="所有仿真选手的语速倍率（循环切换）；你语音发言后会自动匹配你的语速"
+                <button onClick={cycleRate} title={manualRateRef.current ? '所有仿真选手的语速倍率（点击循环切换：手动档）' : 'AI 发言语速自动适配剩余时间（默认 ×1.25，紧张加速/充裕放慢）；点击后切换为手动档'}
                   className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary/60 hover:text-primary cursor-pointer">
-                  🗣 {rateLabel}
+                  🗣 {rateLabel}{!manualRateRef.current && ' 自动'}
                 </button>
                 <ZhToggle compact />
                 {aiSpeech && (
@@ -724,6 +764,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                 <div className="mt-3 flex flex-wrap gap-2">
                   {canUserPoi && !askingPoi && !poiAnswer && !poiPending && (
                     <button onClick={() => setAskingPoi(true)} className="h-10 rounded-md border border-primary/60 bg-primary/10 px-4 text-sm font-semibold text-primary hover:bg-primary/20 cursor-pointer">🙋 提出 POI</button>
+                  )}
+                  {slot.poi && slot.side !== userSide && format.id !== 'wsda' && !canUserPoi && poiCooldown > 0 && sub === 'speaking' && (
+                    <span className="h-10 self-center rounded-md border border-border bg-card px-4 text-sm text-muted-foreground tabular-nums" title="POI 冷却中：刚发起过，须间隔 15 秒">⏳ POI 冷却 {poiCooldown}s</span>
                   )}
                   {sub === 'speaking' && (
                     <button onClick={finishAi} className="h-10 rounded-md border border-border bg-card px-4 text-sm hover:border-primary/60 cursor-pointer">快进 ⏩</button>
@@ -942,6 +985,18 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setPoiDeclinedNote('')
     setLastPoiQuestion(q)
     setPoiAnswer('')
+    // 发起冷却：15 秒内不能再提下一次 POI
+    setPoiCooldown(15)
+    if (poiCooldownRef.current) window.clearInterval(poiCooldownRef.current)
+    poiCooldownRef.current = window.setInterval(() => {
+      setPoiCooldown(c => {
+        if (c <= 1) {
+          if (poiCooldownRef.current) { window.clearInterval(poiCooldownRef.current); poiCooldownRef.current = null }
+          return 0
+        }
+        return c - 1
+      })
+    }, 1000)
     // 对方按「POI 接受率」决定接不接受：拒绝 → 继续发言不受影响；接受 → 说完当前这一句后暂停作答
     const accepted = Math.random() < loadPoiAcceptRate()
     if (!accepted) {

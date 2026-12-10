@@ -355,7 +355,15 @@ export function mergeLlmScores(base: Verdict, input: EvalInput, results: Array<L
         const vals = scores.map(s => s.categories[ci]?.score ?? 0)
         return { label: c.label, max: c.max, score: Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 2) / 2 }
       })
-      speakerScores.push({ ...baseEntry, categories: cats, total: 18 + cats.reduce((a, c) => a + c.score, 0), comment: scores[0].comment || baseEntry.comment })
+      // breakdown 用 LLM 逐维度评语重建（沿用内置评语会与表格新分对不上）
+      const breakdown = cats.map((c, ci) => {
+        const note = scores.map(s => s.categories[ci]?.comment).find(Boolean)
+        return `${c.label}（${c.score}/${c.max}）：${note || (baseEntry.breakdown?.[ci] ?? '')}`
+      })
+      // WSDA 的 18 基准分仅在有实质发言时生效——裁判各项判 0（没填要点/无内容）时总分不应白拿基准分
+      const sideRecs = records.filter(r => r.speaker.side === side)
+      const hasSubstance = sideRecs.some(r => (r.userNotes?.trim() || r.text).trim().length >= 40)
+      speakerScores.push({ ...baseEntry, categories: cats, total: (hasSubstance ? 18 : 0) + cats.reduce((a, c) => a + c.score, 0), comment: scores[0].comment || baseEntry.comment, breakdown })
     }
   } else {
     for (const rec of records) {
@@ -364,9 +372,12 @@ export function mergeLlmScores(base: Verdict, input: EvalInput, results: Array<L
       const baseEntry = base.speakerScores.find(s => s.slotLabel === slot.label && s.speaker.name === rec.speaker.name)
       if (!baseEntry) continue
       const llm = bySlot.get(rec.slotId)
-      speakerScores.push(llm
-        ? { ...baseEntry, categories: llm.categories, total: llm.total, comment: llm.comment || baseEntry.comment }
-        : baseEntry)
+      if (llm) {
+        const breakdown = llm.categories.map((c, ci) => `${c.label}（${c.score}/${c.max}）：${c.comment || (baseEntry.breakdown?.[ci] ?? '')}`)
+        speakerScores.push({ ...baseEntry, categories: llm.categories, total: llm.total, comment: llm.comment || baseEntry.comment, breakdown })
+      } else {
+        speakerScores.push(baseEntry)
+      }
     }
   }
   if (!speakerScores.length) return null
