@@ -87,7 +87,11 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     if (isUserTurn || slot.kind === 'crossexam' || slot.kind === 'prepbreak') { setAiSpeech(null); return }
     let cancelled = false
     const g = generateSpeech(slot, slot.side, myCase, theirCase, level, motion, format.id, speaker?.tactic ?? 'balanced', records)
-    const effRate = Math.max(0.7, Math.min(2.2, paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()))
+    // 稿量按「固定设计语速」计算：默认平均 1.25 倍（用户手动选过语速则以手动档为准）。
+    // 绝不继承 getSpeechRate() 的当前值——那是上一环节调速器留下的结果（紧张时可能已被推到 2 倍），
+    // 用它算稿量会让下一环节按高倍速体量生成稿子、实际却从 1.25 倍播起 → 稿子偏长读不完。
+    const sizeRate = manualRateRef.current ? getSpeechRate() : 1.25
+    const effRate = Math.max(0.7, Math.min(2.2, paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * sizeRate))
     // 稿量基准按所用语音标定：豆包实测自然语速约 95 wpm（慢于浏览器 TTS 的 165），生成目标 = 说满时长 × 平均 1.25 倍速
     const cps = volcReady() ? VOLC_CHARS_PER_SEC : 13.3
     const need = Math.round(slot.durationSec * cps * effRate * 0.98)
@@ -105,7 +109,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     const cfg = loadLlmConfig()
     if (cfg.enabled && cfg.apiKey.trim()) {
       const naturalWpm = volcReady() ? VOLC_NATURAL_WPM : 165
-      const targetWords = Math.max(120, Math.round((slot.durationSec / 60) * naturalWpm * getSpeechRate()))
+      const targetWords = Math.max(120, Math.round((slot.durationSec / 60) * naturalWpm * sizeRate))
       llmSpeech(cfg, {
         speakerName: speaker?.name ?? 'Debater', slot, side: slot.side, motion,
         formatName: format.name, level, tactic: speaker?.tactic ?? 'balanced',
@@ -212,6 +216,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     extCountRef.current = 0
     finishingRef.current = false
     setTempRateBoost(1) // POI 补时语速只在当前环节生效，换环节还原
+    if (!manualRateRef.current) setDynRate(1.25) // 调速从 1.25 基准重新自适应，不继承上一环节被逼出的高倍速
     setPoiAccepted(0)
     setNotes('')
     setActiveOffer(null)
