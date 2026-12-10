@@ -129,6 +129,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const sentenceElsRef = useRef<Array<HTMLElement | null>>([])
   const sentenceHolderRef = useRef<HTMLParagraphElement | null>(null)
   const volcSyncedAtRef = useRef(0) // 最近一次真人语音播放进度回调时间戳：新鲜时时间兜底不得抢跑
+  const lastVoicePosRef = useRef(0) // 最近一次语音同步的绝对字符位置（词边界/播放进度）：调速回切的句对齐基准
   const cdElapsedRef = useRef(0) // 计时镜像：动态语速控制器读取最新已用时间
 
   const [revealed, setRevealed] = useState(0)
@@ -286,6 +287,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       onBoundary: pos => {
         if (ttsToken.current !== tk) return
         boundaryActiveRef.current = true
+        lastVoicePosRef.current = pos
         setRevealed(r => (pos > r ? pos : r))
       },
       onEnd: () => { if (ttsToken.current === tk) extendRef.current() },
@@ -300,6 +302,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
         onProgress: pos => {
           if (ttsToken.current !== tk) return
           volcSyncedAtRef.current = Date.now()
+          lastVoicePosRef.current = pos
           setRevealed(pos) // 直接对齐播放位置（允许回拉，修正时间估算的超前漂移）
         },
         onEnd: () => { if (ttsToken.current === tk) extendRef.current() },
@@ -338,6 +341,22 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sub, aiSpeech, ttsOn])
 
+  // 估算「实际朗读到」的绝对字符位置：词边界/播放进度同步优先（精确到词），
+  // 都无（部分音色不触发词边界事件 / 取音频的网络间隙）时按时间线性估算并回退约 2 秒——宁重播半句、不切断半句
+  const estimateSpokenPos = () => {
+    if (boundaryActiveRef.current && lastVoicePosRef.current > 0) return lastVoicePosRef.current
+    const effRate = Math.max(0.7, Math.min(2.2, paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()))
+    const sched = fullTextRef.current.length * Math.min(1, cdElapsedRef.current / (slot.durationSec * 0.92))
+    return Math.max(0, Math.round(sched - 13.3 * effRate * 2))
+  }
+  // 回切到包含 pos 的句子的句首（句对齐：保证整句完整说完再进入下一句，绝不从句中切断）
+  const sentenceStartAt = (pos: number) => {
+    let cut = 0
+    for (const s of speechSentences) { if (s.start <= pos) cut = s.start; else break }
+    return cut
+  }
+  const lastRateRestartAtRef = useRef(0) // 上次调速重启时间：2.5 秒节流，避免频繁重播当前句
+
   // 动态语速控制器：计时固定走（与发言速度解耦），语速随剩余时间自适应——
   // 默认 1.25 倍起步（LLM 稿件普遍偏长，默认略快保证说满）；剩余时间紧张则按缺口加速（封顶 2 倍），
   // 时间充裕则放慢（下限 0.85）。用户手动选过语速后退出自动控制。POI/提问中不介入。
@@ -358,10 +377,14 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setDynRate(target)
     setSpeechRateState(target) // 🗣 按钮标签同步显示当前生效倍率
     setTempRateBoost(1) // 复位补时 boost，让新倍率干净生效
-    // 语速即时生效：从当前进度处按新倍率续讲
+    // 换倍率时绝不从句子中间切断：回切到「正在朗读的句子」的句首，整句按新倍率说完再进入下一句；
+    // 真人语音逐句合成实时读取新倍率、不打断当前句；浏览器 TTS 重启做 2.5 秒节流，避免频繁重播
+    setSpeechRate(target)
+    if (volcReady()) return // 真人语音：下一句合成时自然按新倍率，正在播的句子完整播完
+    if (Date.now() - lastRateRestartAtRef.current < 2500) return // 节流：排队中的后续句子按新倍率生效
+    lastRateRestartAtRef.current = Date.now()
     stopSpeak()
-    const cut = Math.max(0, fullText.lastIndexOf(' ', revealedRef.current))
-    rebuildChunks(fullText, cut)
+    rebuildChunks(fullText, sentenceStartAt(estimateSpokenPos()))
     speakQueued(chunksRef.current, chunkBaseRef.current, false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cd.remain])
@@ -384,11 +407,11 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     setDynRate(next)
     setSpeechRateState(next)
     setSpeechRate(next)
-    // 语速即时生效：若正在朗读，从当前进度处按新倍率继续；剩余时间由续讲机制说满
-    if (aiSpeech && sub === 'speaking' && ttsOn && revealed < fullText.length) {
+    // 语速即时生效：若正在朗读，从当前句的句首按新倍率重说（句对齐，绝不半句跳句）；
+    // 真人语音不打断，下一句合成自然按新倍率
+    if (aiSpeech && sub === 'speaking' && ttsOn && revealedRef.current < fullTextRef.current.length && !volcReady()) {
       stopSpeak()
-      const cut = Math.max(0, fullText.lastIndexOf(' ', revealed))
-      rebuildChunks(fullText, cut)
+      rebuildChunks(fullTextRef.current, sentenceStartAt(estimateSpokenPos()))
       speakQueued(chunksRef.current, chunkBaseRef.current, false)
     }
   }
