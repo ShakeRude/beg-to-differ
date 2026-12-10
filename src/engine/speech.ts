@@ -226,6 +226,14 @@ export function paceToRate(pace: number, rateDelta: number): number {
 }
 
 /**
+ * 豆包 seed-tts 英文实测自然语速基准（speed=1.0 时约 95 词/分钟，明显慢于浏览器 TTS 的 ~165）。
+ * 生成稿量与动态调速均以此为基准标定：稿量 = 时长 × 95 × 目标倍速（默认平均 1.25 倍），
+ * 保证 1.25 倍速即可说满赛制时长，不再被逼到接近 2 倍速。浏览器 TTS 仍用 165 wpm / 13.3 字符/秒。
+ */
+export const VOLC_NATURAL_WPM = 95
+export const VOLC_CHARS_PER_SEC = 8.4 // ≈ 95 wpm × 5.3 字符/词 ÷ 60 秒
+
+/**
  * 朗读文本。pace 为选手语速数值（20-99），voice 为选手口音身份。
  * 最终语速 = 150wpm 基准（含个人微调）× 全局语速倍率（用户可调 / 自动匹配用户语速）。
  * onBoundary：浏览器支持时按词边界回调字符位置，用于字幕与语音逐字同步；onEnd：本段朗读结束回调。

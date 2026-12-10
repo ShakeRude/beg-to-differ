@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { beep, fmt, useCountdown } from '../hooks/useCountdown'
 import { answerPoi, extensionParagraph, generatePoi, generateSpeech, targetedPoi } from '../engine/debaters'
-import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate } from '../engine/speech'
+import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate, VOLC_NATURAL_WPM, VOLC_CHARS_PER_SEC } from '../engine/speech'
 import { TimerRing, SpeakerAvatar } from '../components/arena'
 import { ZhToggle, ZhText, useShowZh } from '../components/Bilingual'
 import { MicButton } from '../components/MicButton'
@@ -86,7 +86,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     let cancelled = false
     const g = generateSpeech(slot, slot.side, myCase, theirCase, level, motion, format.id, speaker?.tactic ?? 'balanced', records)
     const effRate = Math.max(0.7, Math.min(2.2, paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()))
-    const need = Math.round(slot.durationSec * 13.3 * effRate * 0.98)
+    // 稿量基准按所用语音标定：豆包实测自然语速约 95 wpm（慢于浏览器 TTS 的 165），生成目标 = 说满时长 × 平均 1.25 倍速
+    const cps = volcReady() ? VOLC_CHARS_PER_SEC : 13.3
+    const need = Math.round(slot.durationSec * cps * effRate * 0.98)
     const finalize = (raw: string, zh: string[]) => {
       let text = raw.trim()
       let n = 0
@@ -100,7 +102,8 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     }
     const cfg = loadLlmConfig()
     if (cfg.enabled && cfg.apiKey.trim()) {
-      const targetWords = Math.max(120, Math.round((slot.durationSec / 60) * 165 * getSpeechRate()))
+      const naturalWpm = volcReady() ? VOLC_NATURAL_WPM : 165
+      const targetWords = Math.max(120, Math.round((slot.durationSec / 60) * naturalWpm * getSpeechRate()))
       llmSpeech(cfg, {
         speakerName: speaker?.name ?? 'Debater', slot, side: slot.side, motion,
         formatName: format.name, level, tactic: speaker?.tactic ?? 'balanced',
@@ -365,7 +368,8 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     if (boundaryActiveRef.current && lastVoicePosRef.current > 0) return lastVoicePosRef.current
     const effRate = Math.max(0.7, Math.min(2.2, paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()))
     const sched = fullTextRef.current.length * Math.min(1, cdElapsedRef.current / (slot.durationSec * 0.92))
-    return Math.max(0, Math.round(sched - 13.3 * effRate * 2))
+    const cps = volcReady() ? VOLC_CHARS_PER_SEC : 13.3
+    return Math.max(0, Math.round(sched - cps * effRate * 2))
   }
   // 回切到包含 pos 的句子的句首（句对齐：保证整句完整说完再进入下一句，绝不从句中切断）
   const sentenceStartAt = (pos: number) => {
@@ -386,8 +390,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     if (cd.remain > slot.durationSec || cd.remain <= 0) return
     const total = fullText.length
     if (!total || revealedRef.current >= total) return
-    // 需要达到的语速 = 剩余字符 ÷ 剩余时间 ÷ 标准语速字符率（13.3 字符/秒）
-    const needRate = (total - revealedRef.current) / Math.max(1, cd.remain - 3) / (13.3 * getSpeechRate())
+    // 需要达到的语速 = 剩余字符 ÷ 剩余时间 ÷ 基准字符率（按所用语音标定：豆包 8.4 / 浏览器 13.3 字符/秒）
+    const cps = volcReady() ? VOLC_CHARS_PER_SEC : 13.3
+    const needRate = (total - revealedRef.current) / Math.max(1, cd.remain - 3) / (cps * getSpeechRate())
     let target = 1.25 // 默认 1.25 倍：LLM 稿件偏长，默认略快保证说满
     if (needRate > 1.15) target = Math.min(2, needRate) // 时间紧张：按缺口加速（封顶 2 倍）
     else if (needRate < 1.0) target = Math.max(1.0, needRate) // 时间充裕：放慢（下限 1.0，不低于标准语速）
@@ -1009,7 +1014,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     const baseRate = paceToRate(speaker?.stats.pace ?? 70, speaker?.voice?.rateDelta ?? 0) * getSpeechRate()
     if (cd.remain > 10 && leftChars > 0) {
       const needPerSec = leftChars / Math.max(1, cd.remain - 4)
-      const boost = needPerSec / (13.3 * baseRate)
+      const boost = needPerSec / ((volcReady() ? VOLC_CHARS_PER_SEC : 13.3) * baseRate)
       setTempRateBoost(boost > 1.08 ? boost : 1)
     }
     rebuildChunks(fullText, cut)
