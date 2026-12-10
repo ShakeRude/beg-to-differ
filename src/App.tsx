@@ -48,7 +48,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config, sessionKey])
 
-  const start = (c: GameConfig) => { setConfig(c); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setMatchRecords([]); setPhase(c.coach ? 'coach' : 'prep') }
+  const start = (c: GameConfig) => { setConfig(c); setVerdict(null); setDeltas(undefined); setMotionHistory([]); setMatchRecords([]); setPhase(c.spectate ? 'debate' : c.coach ? 'coach' : 'prep') }
 
   // LLM 裁判逐段发言动态评分：内置评分先出（保证永有结果），在线 AI 启用时对每段真实发言打分，
   // 覆盖内置分——评分依据是场上说了什么，而不是赛前预制的规则系数
@@ -216,6 +216,7 @@ export default function App() {
             propCase={game.propCase}
             oppCase={game.oppCase}
             incomingPoi={config.incomingPoi}
+            spectate={config.spectate}
             onFinish={finishDebate}
           />
         )}

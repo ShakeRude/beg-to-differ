@@ -25,6 +25,8 @@ export interface GameConfig {
   incomingPoi: boolean
   /** 自选仿真选手：slotId → personaId */
   picks: Record<string, string>
+  /** 观战学习模式：不担任任何辩手，正反双方全部由 AI 出场，全程旁听对辩 */
+  spectate: boolean
 }
 
 export default function SetupScreen({ onStart, onDaily, onStats }: {
@@ -40,6 +42,8 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
   const [panel, setPanel] = useState(false)
   const [intel, setIntel] = useState(true)
   const [incomingPoi, setIncomingPoi] = useState(false)
+  // 观战学习模式：不占辩位，双方全 AI，全程旁听
+  const [spectate, setSpectate] = useState(false)
   const [mode, setMode] = useState<'random' | 'pick' | 'custom'>('random')
   const [motion, setMotion] = useState(() => {
     const list = motionsFor('jwsd')
@@ -130,7 +134,7 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
     [formatId, level, userSlots, userName, namesVersion, picks],
   )
 
-  const valid = userSlots.length > 0 && !replyInvalid && effectiveMotion.length > 3
+  const valid = (userSlots.length > 0 || spectate) && !replyInvalid && effectiveMotion.length > 3
 
   const confirmRename = (personaId: string) => {
     saveCustomName(personaId, renameValue)
@@ -287,9 +291,24 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
         </div>
       </section>
 
-      {/* 辩位选择 */}
+      {/* 参赛方式：上场比赛 / 观战学习 */}
       <section className="mt-8">
-        <h2 className="font-display text-lg font-bold text-primary">第四步 · 选择你的辩位</h2>
+        <h2 className="font-display text-lg font-bold text-primary">第四步 · 参赛方式</h2>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <button onClick={() => setSpectate(false)}
+            className={`rounded-xl border p-4 text-left transition hover:border-primary/60 focus-visible:outline-2 focus-visible:outline-ring cursor-pointer ${!spectate ? 'border-primary bg-primary/10' : 'border-border bg-card'}`}>
+            <div className="font-display font-bold">🎤 上场比赛</div>
+            <div className="mt-1 text-xs leading-relaxed text-muted-foreground">担任以下辩位，与仿真辩手同台对辩。</div>
+          </button>
+          <button onClick={() => { setSpectate(true); setUserSlots([]) }}
+            className={`rounded-xl border p-4 text-left transition hover:border-primary/60 focus-visible:outline-2 focus-visible:outline-ring cursor-pointer ${spectate ? 'border-primary bg-primary/10' : 'border-border bg-card'}`}>
+            <div className="font-display font-bold">🎧 观战学习</div>
+            <div className="mt-1 text-xs leading-relaxed text-muted-foreground">不担任任何辩手：正反双方全部由 AI 辩手出场，盘问与 POI 全自动进行，你全程旁听完整对辩，赛后照常获得裁判复盘——适合学习高水平攻防。</div>
+          </button>
+        </div>
+
+        {!spectate && (<>
+        <h3 className="mt-5 font-display text-sm font-bold text-primary">选择你的辩位</h3>
         <p className="mt-1 text-xs text-muted-foreground">
           {formatId === 'wsda' ? '一对一赛制：选择你代表的持方，对方由仿真辩手担任。'
             : formatId === 'bp' ? 'BP 赛制：选择你担任的角色，你的搭档与其余三队全部由仿真辩手担任。'
@@ -329,10 +348,16 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
           </div>
         )}
         {replyInvalid && <p className="mt-2 text-xs text-red-400">Reply 只能由本队一辩或二辩担任——请先选择同方的「一辩」或「二辩」。</p>}
+        </>)}
+        {spectate && (
+          <p className="mt-4 rounded-lg border border-dashed border-primary/40 bg-primary/5 p-3 text-xs leading-relaxed text-primary">
+            🎧 观战模式已开启：下方名单即本场全部 AI 辩手。比赛开始后无需任何操作，可点击「快进 ⏩」跳过当前发言、点左侧发言顺序跳转环节。
+          </p>
+        )}
       </section>
 
       {/* 选手名单 */}
-      {userSlots.length > 0 && !replyInvalid && (
+      {(userSlots.length > 0 || spectate) && !replyInvalid && (
         <section className="mt-8">
           <h2 className="font-display text-lg font-bold text-primary">本场选手名单 <span className="text-xs font-normal text-muted-foreground">（已按「{LEVELS.find(l => l.id === level)?.name}」级别生成 · 点 ✎ 改名 · 下拉按风格自选队友与对手）</span></h2>
           <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -376,8 +401,9 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
         </section>
       )}
 
-      {/* 赛前辅导 + 裁判团 + 战术准备室 + 对方 POI 开关 */}
-      <section className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {/* 赛前辅导 + 裁判团 + 战术准备室 + 对方 POI 开关（观战模式下仅保留裁判团） */}
+      <section className={`mt-8 grid gap-3 sm:grid-cols-2 ${spectate ? 'lg:grid-cols-1' : 'lg:grid-cols-4'}`}>
+        {!spectate && (
         <div className="rounded-xl border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -393,6 +419,7 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
             </button>
           </div>
         </div>
+        )}
         <div className="rounded-xl border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -407,6 +434,7 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
             </button>
           </div>
         </div>
+        {!spectate && (<>
         <div className="rounded-xl border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -435,6 +463,7 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
             </button>
           </div>
         </div>
+        </>)}
       </section>
 
       {/* 积分榜 */}
@@ -452,20 +481,22 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
 
       {/* 开始 */}
       <section className="mt-10 flex flex-col items-start gap-3 sm:flex-row sm:items-end">
-        <div>
-          <label className="text-xs text-muted-foreground">你的署名（用于裁判复盘与积分榜）</label>
-          <input value={userName} onChange={e => setUserName(e.target.value)} maxLength={12}
-            className="mt-1 block h-11 w-48 rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
-        </div>
+        {!spectate && (
+          <div>
+            <label className="text-xs text-muted-foreground">你的署名（用于裁判复盘与积分榜）</label>
+            <input value={userName} onChange={e => setUserName(e.target.value)} maxLength={12}
+              className="mt-1 block h-11 w-48 rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
+          </div>
+        )}
         <button disabled={!valid}
           onClick={() => {
             if (mode === 'custom') pushCustomMotion(effectiveMotion)
-            onStart({ formatId, motion: effectiveMotion, level, userSlotIds: userSlots, userName: userName || '我', coach, panel, intel, incomingPoi, picks })
+            onStart({ formatId, motion: effectiveMotion, level, userSlotIds: spectate ? [] : userSlots, userName: userName || '我', coach: spectate ? false : coach, panel, intel: spectate ? false : intel, incomingPoi: spectate ? false : incomingPoi, picks, spectate })
           }}
           className="h-12 rounded-lg bg-primary px-8 font-display text-base font-bold text-primary-foreground transition hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer focus-visible:outline-2 focus-visible:outline-ring">
-          {coach ? '公布辩题，先上赛前辅导 →' : '公布辩题，开始 15 分钟准备 →'}
+          {spectate ? '开始观战：直接进入比赛 →' : coach ? '公布辩题，先上赛前辅导 →' : '公布辩题，开始 15 分钟准备 →'}
         </button>
-        {!valid && userSlots.length === 0 && <span className="text-xs text-red-400">请先选择你的辩位</span>}
+        {!valid && userSlots.length === 0 && !spectate && <span className="text-xs text-red-400">请先选择你的辩位</span>}
       </section>
       </>)}
     </div>

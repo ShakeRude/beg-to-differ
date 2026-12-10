@@ -18,6 +18,8 @@ interface Props {
   oppCase: CaseFile
   /** 对方是否会在用户发言的 POI 窗口内起立提问（默认关闭，由用户在赛前设置中自行勾选） */
   incomingPoi: boolean
+  /** 观战学习模式：双方全 AI，盘问/准备全自动进行，用户只旁听 */
+  spectate?: boolean
   onFinish: (records: SpeechRecord[], poiAskedByUser: number, userQuestions: string[]) => void
 }
 
@@ -25,7 +27,7 @@ interface PoiOffer { from: string; question: string; atSec: number; voice?: impo
 
 type SubPhase = 'ready' | 'speaking' | 'notes'
 
-export default function DebateScreen({ format, motion, level, debaters, userSide, propCase, oppCase, incomingPoi, onFinish }: Props) {
+export default function DebateScreen({ format, motion, level, debaters, userSide, propCase, oppCase, incomingPoi, spectate, onFinish }: Props) {
   const slots = format.slots
   const [idx, setIdx] = useState(0)
   const [records, setRecords] = useState<SpeechRecord[]>([])
@@ -586,7 +588,53 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   }
 
   /* ---- 交叉质询（WSDA） ---- */
-  const cxByUser = slot.kind === 'crossexam' && slot.side === userSide // 用户所在方提问
+  const isSpectate = !!spectate
+  // 观战模式：盘问双方都是 AI——自动问答、自动推进，用户只旁听
+  const cxAuto = isSpectate && slot.kind === 'crossexam'
+  const cxByUser = slot.kind === 'crossexam' && slot.side === userSide && !isSpectate // 用户所在方提问
+
+  // 观战·盘问自动开题：进入环节后稍作停顿自动开始计时
+  useEffect(() => {
+    if (cxAuto && sub === 'ready') {
+      const t = window.setTimeout(() => { cd.start(); setSub('speaking'); beep(660, 0.12, 1) }, 1200)
+      return () => window.clearTimeout(t)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cxAuto, sub])
+
+  // 观战·盘问自动进行：提问方 AI 出题（优先针对场上真实交锋），应答方 AI 作答，TTS 朗读问答；
+  // 满 CX_ROUNDS 轮后停顿片刻自动进入下一环节
+  const CX_ROUNDS = 3
+  useEffect(() => {
+    if (!cxAuto || sub !== 'speaking') return
+    if (cxLog.length >= CX_ROUNDS) {
+      const t = window.setTimeout(() => next(null), 2500)
+      return () => window.clearTimeout(t)
+    }
+    const t = window.setTimeout(() => {
+      const askingCase = slot.side === 'prop' ? propCase : oppCase
+      const defendingCase = slot.side === 'prop' ? oppCase : propCase
+      const q = targetedPoi(records) ?? generatePoi(askingCase, level)
+      const a = answerPoi(q, defendingCase, level)
+      setCxLog(prev => [...prev, { q, a, byUser: false }])
+      if (ttsOn) {
+        const asker = debaters.find(d => d.side === slot.side && !d.isUser)
+        const defender = debaters.find(d => d.side !== slot.side && !d.isUser)
+        speak(q, { pace: asker?.stats.pace, voice: asker?.voice, onEnd: () => speak(a, { pace: defender?.stats.pace, voice: defender?.voice }) })
+      }
+    }, cxLog.length === 0 ? 1500 : 7000)
+    return () => window.clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cxAuto, sub, cxLog.length])
+
+  // 观战·强制准备自动快进：双方准备环节不停留，3 秒后直接进入下一环节
+  useEffect(() => {
+    if (isSpectate && slot.kind === 'prepbreak') {
+      const t = window.setTimeout(() => next(null), 3000)
+      return () => window.clearTimeout(t)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSpectate, slot.kind])
   const cxQuestions = useMemo(() => {
     if (slot.kind !== 'crossexam') return []
     return [0, 1, 2].map(() => generatePoi(slot.side === 'prop' ? propCase : oppCase, level))
@@ -615,7 +663,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   }
 
   const poiWindowOpen = !!slot.poi && effElapsed >= slot.poi.startSec && effElapsed <= slot.poi.endSec
-  const canUserPoi = !isUserTurn && !!slot.poi && slot.side !== userSide && sub === 'speaking' && poiWindowOpen && format.id !== 'wsda' && poiCooldown <= 0
+  const canUserPoi = !isSpectate && !isUserTurn && !!slot.poi && slot.side !== userSide && sub === 'speaking' && poiWindowOpen && format.id !== 'wsda' && poiCooldown <= 0
 
   const userSlotIdxs = slots.map((s, i) => ({ s, i })).filter(x => debaters.find(d => d.slotId === x.s.id)?.isUser)
 
@@ -721,15 +769,22 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
             {/* 交叉盘问 */}
             {slot.kind === 'crossexam' && (
               <div>
-                {sub === 'ready' && (
+                {sub === 'ready' && (cxAuto
+                  ? <p className="animate-pulse text-sm text-muted-foreground">🎙 双方辩手就位，盘问即将开始……</p>
+                  : (
                   <button onClick={() => { cd.start(); setSub('speaking'); beep(660, 0.12, 1) }}
                     className="h-11 rounded-md bg-primary px-6 text-sm font-bold text-primary-foreground hover:brightness-110 cursor-pointer">
                     开始盘问（1 分钟）→
                   </button>
+                  )
                 )}
                 {sub === 'speaking' && (
                   <div className="space-y-3">
-                    {cxByUser ? (
+                    {cxAuto ? (
+                      <p className="text-sm text-muted-foreground">
+                        ⚔️ {slot.side === 'prop' ? '正方' : '反方'} AI 正在盘问对方，问答自动进行中（{Math.min(cxLog.length, CX_ROUNDS)} / {CX_ROUNDS} 轮）……
+                      </p>
+                    ) : cxByUser ? (
                       <>
                         <p className="text-sm text-muted-foreground">轮到你方提问。选择一个预设问题，或自己输入：</p>
                         <div className="grid gap-2">
@@ -765,7 +820,12 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
                         <p className="mt-1"><span className="text-emerald-300 font-semibold">A：</span>{c.a}</p>
                       </div>
                     ))}
-                    <button onClick={() => next(null)} className="h-10 rounded-md border border-border bg-card px-5 text-sm hover:border-primary/60 cursor-pointer">结束盘问 →</button>
+                    {!cxAuto && (
+                      <button onClick={() => next(null)} className="h-10 rounded-md border border-border bg-card px-5 text-sm hover:border-primary/60 cursor-pointer">结束盘问 →</button>
+                    )}
+                    {cxAuto && cxLog.length >= CX_ROUNDS && (
+                      <p className="text-xs text-muted-foreground">盘问结束，即将进入下一环节……</p>
+                    )}
                   </div>
                 )}
               </div>
