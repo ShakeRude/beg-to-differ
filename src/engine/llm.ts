@@ -177,6 +177,7 @@ export async function llmSpeech(cfg: LlmConfig, p: {
     `Your team's case:\n${caseDigest(p.myCase)}`,
     `Anticipated opponent case:\n${caseDigest(p.theirCase)}`,
     'Write ONLY the speech itself, in spoken English, first person, addressing the judge naturally. Flowing paragraphs, no headings, no bullet points, no meta commentary. Rebut specific things the other side actually said (quote or paraphrase them), then rebuild and extend your own case. Sound like a real teenager at a tournament: confident, natural, persuasive.',
+    'Never reuse stock phrases, sentences, or metaphors that appeared in earlier speeches — write fresh wording every time.',
   ].join('\n')
   const user = [
     `Your role now: ${p.slot.label} (${p.slot.roleEn}). Duty: ${p.slot.duty}.`,
@@ -185,6 +186,36 @@ export async function llmSpeech(cfg: LlmConfig, p: {
     'Now deliver your speech.',
   ].join('\n')
   return chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: user }], { maxTokens: Math.min(2600, Math.round(p.targetWords * 1.8) + 200), timeoutMs: 60000 })
+}
+
+/**
+ * LLM 发言篇幅不足时的续写：延续同一篇发言、同一口吻补全新内容。
+ * 替代「往 LLM 稿子里拼内置模板段落」的做法，保证通篇同一声音，不再冒出固定套话。
+ * 任何失败由调用方回退内置模板兜底。
+ */
+export async function llmContinue(cfg: LlmConfig, p: {
+  speakerName: string
+  slot: SpeechSlot
+  side: Side
+  motion: string
+  formatName: string
+  level: Level
+  theirCase: CaseFile
+  spokenSoFar: string
+  moreWords: number
+}): Promise<string> {
+  const system = [
+    `You are ${p.speakerName}, ${LEVEL_EN[p.level]}, mid-speech in a ${p.formatName} debate.`,
+    `Side: ${sideEn(p.side)}. Motion: "${p.motion}".`,
+    `Your role in this speech: ${p.slot.label} (${p.slot.roleEn}). Duty: ${p.slot.duty}.`,
+    `Anticipated opponent case:\n${caseDigest(p.theirCase)}`,
+    `You have already spoken (the last part):\n${p.spokenSoFar.slice(-1200)}`,
+    `Continue the SAME speech with about ${p.moreWords} more words of NEW material — deeper mechanisms, stakeholder impact, rebuttal of the other side, or weighing. Match the style and flow of what you already said. Write ONLY the continuation itself: no headings, no meta commentary, and do not repeat anything you already said.`,
+  ].join('\n')
+  return chat(cfg, [
+    { role: 'system', content: system },
+    { role: 'user', content: 'Continue your speech now.' },
+  ], { maxTokens: Math.min(2000, Math.round(p.moreWords * 1.8) + 150), timeoutMs: 45000 })
 }
 
 /** POI 即时应答：发言人被打断，40-80 词现场回应 */

@@ -5,7 +5,7 @@ import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakC
 import { TimerRing, SpeakerAvatar } from '../components/arena'
 import { ZhToggle, ZhText, useShowZh } from '../components/Bilingual'
 import { MicButton } from '../components/MicButton'
-import { loadLlmConfig, llmReady, llmSpeech, llmPoiAnswer } from '../engine/llm'
+import { loadLlmConfig, llmReady, llmSpeech, llmContinue, llmPoiAnswer } from '../engine/llm'
 import type { CaseFile, Debater, FormatDef, Level, SpeechRecord, SpeechSlot, VoiceStats } from '../engine/types'
 
 interface Props {
@@ -106,7 +106,25 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
         formatName: format.name, level, tactic: speaker?.tactic ?? 'balanced',
         myCase, theirCase, records, targetWords,
       })
-        .then(txt => { if (!cancelled) { setAiSrc('llm'); setAiSpeech(finalize(txt, [...g.zhPoints])) } })
+        .then(async txt => {
+          if (cancelled) return
+          setAiSrc('llm')
+          let text = txt.trim()
+          const zh = [...g.zhPoints]
+          // 篇幅不足：优先请大模型续写同口吻的新内容，杜绝内置模板拼进 LLM 稿子（那正是套话反复出现的来源）；
+          // 续写失败或仍不足时由 finalize 回退内置模板兜底
+          if (text.length < need) {
+            try {
+              const moreWords = Math.max(80, Math.round((need - text.length) / 6))
+              const cont = (await llmContinue(cfg, {
+                speakerName: speaker?.name ?? 'Debater', slot, side: slot.side, motion,
+                formatName: format.name, level, theirCase, spokenSoFar: text, moreWords,
+              })).trim()
+              if (!cancelled && cont) text = `${text}\n\n${cont}`
+            } catch { /* 续写失败：finalize 内置模板兜底 */ }
+          }
+          if (!cancelled) setAiSpeech(finalize(text, zh))
+        })
         .catch(() => { if (!cancelled) { setAiSrc('builtin'); setAiSpeech(finalize(g.text, [...g.zhPoints])) } })
     } else {
       setAiSpeech(finalize(g.text, [...g.zhPoints]))
