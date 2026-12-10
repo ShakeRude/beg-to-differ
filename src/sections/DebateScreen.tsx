@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { beep, fmt, useCountdown } from '../hooks/useCountdown'
-import { answerPoi, extensionParagraph, generatePoi, generateSpeech, targetedPoi } from '../engine/debaters'
+import { answerPoi, generatePoi, generateSpeech, targetedPoi } from '../engine/debaters'
 import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate, VOLC_NATURAL_WPM, VOLC_CHARS_PER_SEC } from '../engine/speech'
 import { TimerRing, SpeakerAvatar } from '../components/arena'
 import { ZhToggle, ZhText, useShowZh } from '../components/Bilingual'
@@ -95,17 +95,8 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     // 稿量基准按所用语音标定：豆包实测自然语速约 95 wpm（慢于浏览器 TTS 的 165），生成目标 = 说满时长 × 平均 1.25 倍速
     const cps = volcReady() ? VOLC_CHARS_PER_SEC : 13.3
     const need = Math.round(slot.durationSec * cps * effRate * 0.98)
-    const finalize = (raw: string, zh: string[]) => {
-      let text = raw.trim()
-      let n = 0
-      while (text.length < need && n < 60) {
-        n += 1
-        const ext = extensionParagraph(slot, slot.side, myCase, theirCase, level, motion, n)
-        text += '\n\n' + ext.en
-        if (ext.zh) zh.push(ext.zh)
-      }
-      return { text, zhPoints: zh }
-    }
+    // 不用内置模板凑时长：稿子偏短就偏短，念完即结束环节（need 仅用于决定是否请大模型续写）
+    const finalize = (raw: string, zh: string[]) => ({ text: raw.trim(), zhPoints: zh })
     const cfg = loadLlmConfig()
     if (cfg.enabled && cfg.apiKey.trim()) {
       const naturalWpm = volcReady() ? VOLC_NATURAL_WPM : 165
@@ -147,7 +138,6 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const fullTextRef = useRef('')
   const ttsToken = useRef(0)          // 每次发起朗读 +1，作废旧的回调
   const boundaryActiveRef = useRef(false) // 浏览器支持词边界事件后，字幕改由语音驱动
-  const extCountRef = useRef(0)
   const finishingRef = useRef(false)  // 快进/收尾中，禁止续讲
   // 分句朗读：长文本一次性交给 TTS 会卡顿/重复，切成短句后整批排入语音队列（播客式连续语流）
   const chunksRef = useRef<string[]>([])
@@ -213,7 +203,6 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     chunkBaseRef.current = []
     ttsToken.current += 1
     boundaryActiveRef.current = false
-    extCountRef.current = 0
     finishingRef.current = false
     setTempRateBoost(1) // POI 补时语速只在当前环节生效，换环节还原
     if (!manualRateRef.current) setDynRate(1.25) // 调速从 1.25 基准重新自适应，不继承上一环节被逼出的高倍速
@@ -341,20 +330,13 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     fireBrowser()
   }
 
-  // 用最新 state 包装的续讲函数（避免闭包过期）：语音播完但时间未到 → 补充实质延伸内容继续说满
+  // 用最新 state 包装的「朗读完毕」回调（避免闭包过期）：稿子念完即结束本环节——
+  // 不再用内置模板凑时长（说满时长的任务由生成端按 1.25 倍语速的体量保证，念完就结束，画蛇添足的填充已移除）
   const extendRef = useRef<() => void>(() => {})
   extendRef.current = () => {
     if (finishingRef.current) return
     if (sub !== 'speaking' || isUserTurn || !aiSpeech) return
-    if (cd.remain <= 8) return
-    const n = ++extCountRef.current
-    const ext = extensionParagraph(slot, slot.side, myCase, theirCase, level, motion, n + 60)
-    const newFull = fullTextRef.current + '\n\n' + ext.en
-    const oldLen = chunksRef.current.length
-    fullTextRef.current = newFull
-    setFullText(newFull)
-    appendChunks(ext.en, newFull, fullText.length)
-    speakQueued(chunksRef.current.slice(oldLen), chunkBaseRef.current.slice(oldLen), true)
+    finishAi()
   }
 
   // TTS：AI 发言朗读（口音/音高/语速随选手身份），环节结束即停
