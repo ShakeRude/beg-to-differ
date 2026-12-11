@@ -426,6 +426,8 @@ export interface VolcSpeakOpts {
   onFail?: () => void
   /** 播放进度：每句块按 audio.currentTime/duration 插值回调全文绝对字符位置（字幕跟读同步用） */
   onProgress?: (absCharPos: number) => void
+  /** 观战录音：本句块的 MP3 base64 数据（豆包语音本身就是 MP3，直接累积即得录音文件） */
+  onChunk?: (base64: string) => void
 }
 
 /**
@@ -453,6 +455,7 @@ export function volcSpeakChunks(chunks: string[], bases: number[], opts: VolcSpe
     try {
       const url = await fetchVolcAudio(text, voiceType)
       if (tk !== volcToken) return
+      opts.onChunk?.(url.slice(url.indexOf(',') + 1)) // 观战录音：累积本句块的 MP3 数据
       const audio = new Audio(url)
       activeVolcAudios.add(audio)
       const done = () => {
@@ -487,6 +490,54 @@ export function volcSpeakChunks(chunks: string[], bases: number[], opts: VolcSpe
 export function volcSpeak(text: string, opts: VolcSpeakOpts = {}): boolean {
   return volcSpeakChunks([text], [0], opts)
 }
+
+/* -------- 观战录音：累积每段发言的真人语音 MP3 数据 --------
+ * 豆包语音链路本身产出 MP3，直接累积各句块的 base64 即得每段发言的录音文件；
+ * 浏览器 TTS 无法捕获音频（无 AudioContext 通路），该环节标记 missed 不提供下载。 */
+
+export interface SpeechRecording { slotId: string; label: string; base64: string; missed: boolean }
+
+const recordings = new Map<string, SpeechRecording>()
+
+export function startSpeechRecording(slotId: string, label: string) {
+  recordings.set(slotId, { slotId, label, base64: '', missed: false })
+}
+
+export function recordTtsChunk(slotId: string, base64: string) {
+  const r = recordings.get(slotId)
+  if (r) r.base64 += base64
+}
+
+export function markRecordingMissed(slotId: string) {
+  const r = recordings.get(slotId)
+  if (r) r.missed = true
+}
+
+export function getRecordings(): SpeechRecording[] {
+  return [...recordings.values()]
+}
+
+export function clearRecordings() {
+  recordings.clear()
+}
+
+/* MP3 静音帧：44.1kHz 128kbps 每帧 417 字节（帧头 FF FB 90 64 + 零数据），
+ * 零 main_data 解码为静音——播放器普遍兼容，用于录音文件里辩位之间的间隔 */
+export function mp3SilenceB64(seconds: number): string {
+  const frameLen = 417
+  const frames = Math.max(1, Math.round(seconds * 44100 / 1152))
+  const buf = new Uint8Array(frames * frameLen)
+  for (let i = 0; i < frames; i++) {
+    const off = i * frameLen
+    buf[off] = 0xff; buf[off + 1] = 0xfb; buf[off + 2] = 0x90; buf[off + 3] = 0x64
+  }
+  let bin = ''
+  for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i])
+  return btoa(bin)
+}
+
+/** 辩位间隔静音（2 秒）：合并录音时在发言块之间插入 */
+export const SILENCE_GAP_B64 = mp3SilenceB64(2)
 
 /** 测试豆包语音：合成并播放一句示例，失败抛错（供设置页自检） */
 export async function testVolcVoice(): Promise<void> {

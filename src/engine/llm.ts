@@ -156,7 +156,7 @@ export async function llmTranslateZh(cfg: LlmConfig, text: string): Promise<stri
   return t.trim()
 }
 
-/** 仿真选手发言：按赛制/辩位/级别/战术人格实时生成，引用场上真实交锋 */
+/** 仿真选手发言：按赛制/辩位/级别/战术人格实时生成，引用场上真实交锋；返回 {text, zh}——zh 为本次发言实际论点的中文要点（供要点速览，非赛前 Case 模板） */
 export async function llmSpeech(cfg: LlmConfig, p: {
   speakerName: string
   slot: SpeechSlot
@@ -169,7 +169,7 @@ export async function llmSpeech(cfg: LlmConfig, p: {
   theirCase: CaseFile
   records: SpeechRecord[]
   targetWords: number
-}): Promise<string> {
+}): Promise<{ text: string; zh: string[] }> {
   const system = [
     `You are ${p.speakerName}, ${LEVEL_EN[p.level]}, competing in a ${p.formatName} debate.`,
     `Side: ${sideEn(p.side)}. Motion: "${p.motion}".`,
@@ -178,6 +178,7 @@ export async function llmSpeech(cfg: LlmConfig, p: {
     `Anticipated opponent case:\n${caseDigest(p.theirCase)}`,
     'Write ONLY the speech itself, in spoken English, first person, addressing the judge naturally. Flowing paragraphs, no headings, no bullet points, no meta commentary. Rebut specific things the other side actually said (quote or paraphrase them), then rebuild and extend your own case. Sound like a real teenager at a tournament: confident, natural, persuasive.',
     'Never reuse stock phrases, sentences, or metaphors that appeared in earlier speeches — write fresh wording every time.',
+    'After the speech, output a line "ZH:" followed by 3-5 short Chinese bullet points (one line each) summarizing the KEY ARGUMENTS YOU ACTUALLY MADE in this speech — derived from what you just said, not from the case plan. These are shown as the Chinese key-points summary.',
   ].join('\n')
   const user = [
     `Your role now: ${p.slot.label} (${p.slot.roleEn}). Duty: ${p.slot.duty}.`,
@@ -185,7 +186,16 @@ export async function llmSpeech(cfg: LlmConfig, p: {
     `Debate so far:\n${recordsDigest(p.records)}`,
     'Now deliver your speech.',
   ].join('\n')
-  return chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: user }], { maxTokens: Math.min(2600, Math.round(p.targetWords * 1.8) + 200), timeoutMs: 60000 })
+  const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: user }], { maxTokens: Math.min(2600, Math.round(p.targetWords * 1.8) + 350), timeoutMs: 60000 })
+  // 解析「发言正文 + ZH: 中文要点」两段
+  const zhMatch = /ZH:\s*([\s\S]*)$/i.exec(raw)
+  const text = (zhMatch ? raw.slice(0, zhMatch.index) : raw).trim()
+  const zh = (zhMatch ? zhMatch[1] : '')
+    .split('\n')
+    .map(s => s.replace(/^[•\-\*\d.\s]+/, '').trim())
+    .filter(s => s.length >= 4)
+    .slice(0, 5)
+  return { text, zh }
 }
 
 /**
@@ -303,8 +313,37 @@ export async function llmCoachReact(cfg: LlmConfig, answer: string, stageQuestio
   return { en, zh }
 }
 
+/** 盘问出题：LLM 基于场上真实交锋与双方立论现场拟一个尖锐的质询问题（攻击机制/证据/权衡），失败返回 null 由调用方回退内置题库 */
+export async function llmPoiQuestion(cfg: LlmConfig, p: {
+  motion: string
+  askingSide: Side
+  myCase: CaseFile
+  theirCase: CaseFile
+  level: Level
+  /** 场上此前的交锋（提问方据此针对真实弱点发问，而非照本宣科） */
+  records: SpeechRecord[]
+}): Promise<string | null> {
+  const lastClash = p.records
+    .filter(r => (r.text || '').length > 60)
+    .slice(-2)
+    .map(r => `[${r.speaker.name} (${r.speaker.side})]: ${(r.text ?? '').slice(0, 350)}`)
+    .join('\n') || '(no prior speeches recorded)'
+  const system = [
+    `You are the questioning debater in a ${p.askingSide === 'prop' ? 'proposition' : 'opposition'} team running cross-examination in an English debate.`,
+    `Motion: "${p.motion}".`,
+    `Your case:\n${caseDigest(p.myCase)}`,
+    `Their anticipated case:\n${caseDigest(p.theirCase)}`,
+    `What actually happened in the round so far:\n${lastClash}`,
+    'Formulate ONE sharp cross-examination question (15-30 spoken English words) that attacks their case where it is weakest: the mechanism that may not hold, the evidence they lack, the weighing they never did, or a concrete example that breaks their causal chain.',
+    'Make it sound like a real debater interrupting mid-speech — direct, pressing, answerable in one breath. Output ONLY the question itself, no quotes, no numbering.',
+  ].join('\n')
+  const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Ask your question now.' }], { maxTokens: 120, timeoutMs: 20000, temperature: 0.6 })
+  const q = raw.trim().replace(/^["“”'']+|["“”'']+$/g, '')
+  return q.length >= 10 ? q : null
+}
+
 /** LLM 裁判逐段发言评分：按赛制评分标准对每段真实发言打分（内容质量/表达/策略），失败返回 null 由调用方回退内置评分 */
-export interface LlmSpeechScore { slotId: string; categories: Array<{ label: string; score: number; max: number; comment: string }>; total: number; comment: string }
+export interface LlmSpeechScore { slotId: string; categories: Array<{ label: string; score: number; max: number; comment: string }>; total: number; comment: string; relevance: 'on-topic' | 'partial' | 'off-topic' }
 
 export async function llmScoreSpeech(cfg: LlmConfig, p: {
   formatId: string
@@ -340,27 +379,45 @@ export async function llmScoreSpeech(cfg: LlmConfig, p: {
     '- Reasoning: is the causal chain complete or does it jump from premise to conclusion?',
     '- Rebuttal: does it engage the opponent\'s actual arguments or just restate position?',
     '- Strategy: time discipline, POI handling, role duty fulfilled.',
+    'RELEVANCE GATE (hard rule, judge this FIRST): "说得好" ≠ "论证得好". Judge whether this speech actually addresses the motion "${p.motion}" — its subject, stakeholders, and clashes:',
+    '  - "on-topic": the speech engages the motion\'s actual subject and clashes.',
+    '  - "partial": some content engages the motion but parts drift away.',
+    '  - "off-topic": the speech is about something unrelated to the motion (however elegant, fluent or structured).',
+    'OFF-TOPIC speeches: cap every argument/content category at 30% of max, no matter how fluent, how many mechanisms/terms/causal connectives/paragraphs it contains — length, vocabulary, connectives and paragraph count CANNOT substitute for relevance. Delivery/Style may still reward good speaking; argument categories may not.',
     `Speech text: "${p.speechText.slice(0, 1600)}"`,
     `Time used: ${Math.round(p.usedSec)}s of ${p.slot.durationSec}s; POIs accepted: ${p.poiAccepted}, offered: ${p.poiOffered}.`,
-    'Output ONLY strict JSON, no prose: {"categories":[{"label":"<name>","score":<number within 0-max>,"comment":"<one short English judge note on THIS category, quoting what the speech actually did>"}...],"total":<sum, plus 18 base for WSDA>,"comment":"<one overall comment in English>"}',
+    'Output ONLY strict JSON, no prose: {"relevance":"on-topic|partial|off-topic","categories":[{"label":"<name>","score":<number within 0-max>,"comment":"<one short English judge note on THIS category, quoting what the speech actually did>"}...],"total":<sum, plus 18 base for WSDA>,"comment":"<one overall comment in English>"}',
   ].join('\n')
   const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Score this speech now.' }], { maxTokens: 320, timeoutMs: 30000, temperature: 0.3 })
   try {
     const m = /\{[\s\S]*\}/.exec(raw)
     if (!m) return null
-    const data = JSON.parse(m[0]) as { categories?: Array<{ label: string; score: number; comment?: string }>; total?: number; comment?: string }
+    const data = JSON.parse(m[0]) as { relevance?: string; categories?: Array<{ label: string; score: number; comment?: string }>; total?: number; comment?: string }
     if (!Array.isArray(data.categories) || !data.categories.length) return null
     const llmCats = data.categories
+    // 相关性门槛本地强制执行：离题 → 内容类维度封顶（说得好≠论证得好，字数/术语/连接词/段落数不能绕开）
+    const relevance = data.relevance === 'off-topic' ? 'off-topic' : data.relevance === 'partial' ? 'partial' : 'on-topic'
+    const capFactor = relevance === 'off-topic' ? 0.3 : relevance === 'partial' ? 0.7 : 1
+    // 内容/论证类维度（其余维度如 Delivery/Style 保留「说得好」的认可）
+    const contentLabels = p.formatId === 'wsda'
+      ? ['analysis', 'reasoning', 'rebuttal', 'overall impact']
+      : ['content']
     const cats = criteria.map(c => {
       const hit = llmCats.find(x => x.label.toLowerCase().startsWith(c.label.toLowerCase().slice(0, 6)))
-      const score = hit ? Math.max(0, Math.min(c.max, Number(hit.score) || 0)) : 0
-      return { label: c.label, score, max: c.max, comment: String(hit?.comment ?? '').slice(0, 100) }
+      let score = hit ? Math.max(0, Math.min(c.max, Number(hit.score) || 0)) : 0
+      const isContent = contentLabels.includes(c.label.toLowerCase())
+      if (isContent && capFactor < 1) {
+        score = Math.min(score, Math.max(0, Math.floor(c.max * capFactor * 2) / 2)) // 封顶到 30%/70%
+      }
+      const note = String(hit?.comment ?? '').slice(0, 100)
+      const cappedNote = isContent && capFactor < 1 ? `[离题封顶 ${Math.round(capFactor * 100)}%] ${note}` : note
+      return { label: c.label, score, max: c.max, comment: cappedNote }
     })
-    // 总分由本地按类别求和（LLM 自行加总常与细目对不上）；WSDA 的 18 基准分仅在有实质发言时生效——
-    // 裁判各项判 0（没填要点/无内容）时总分不应白拿基准分
-    const hasSubstance = p.speechText.trim().length >= 40
+    // 总分由本地按类别求和（LLM 自行加总常与细目对不上）；WSDA 的 18 基准分仅在「有实质发言且不偏离辩题」时生效——
+    // 裁判判 0 或离题时总分不应白拿基准分
+    const hasSubstance = p.speechText.trim().length >= 40 && relevance !== 'off-topic'
     const total = Math.round((cats.reduce((a, c) => a + c.score, 0) + (base && hasSubstance ? base : 0)) * 10) / 10
-    return { slotId: p.slot.id, categories: cats, total, comment: String(data.comment ?? '').slice(0, 120) }
+    return { slotId: p.slot.id, categories: cats, total, comment: String(data.comment ?? '').slice(0, 120), relevance }
   } catch {
     return null
   }

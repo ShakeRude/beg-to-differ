@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { beep, fmt, useCountdown } from '../hooks/useCountdown'
 import { answerPoi, generatePoi, generateSpeech, targetedPoi } from '../engine/debaters'
-import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate, VOLC_NATURAL_WPM, VOLC_CHARS_PER_SEC } from '../engine/speech'
+import { SpeechSession, chunkText, loadTtsEnabled, saveTtsEnabled, speak, speakChunks, queueChunks, polishTranscript, paceToRate, speechRecognitionAvailable, stopSpeak, getSpeechRate, setSpeechRate, volcReady, volcSpeakChunks, SPEECH_RATE_PRESETS, setTempRateBoost, setInterruptAfterCurrent, loadPoiAcceptRate, VOLC_NATURAL_WPM, VOLC_CHARS_PER_SEC, startSpeechRecording, recordTtsChunk, markRecordingMissed } from '../engine/speech'
 import { TimerRing, SpeakerAvatar } from '../components/arena'
 import { ZhToggle, ZhText, useShowZh } from '../components/Bilingual'
 import { MicButton } from '../components/MicButton'
-import { loadLlmConfig, llmReady, llmSpeech, llmContinue, llmPoiAnswer } from '../engine/llm'
+import { loadLlmConfig, llmReady, llmSpeech, llmContinue, llmPoiAnswer, llmPoiQuestion } from '../engine/llm'
 import type { CaseFile, Debater, FormatDef, Level, SpeechRecord, SpeechSlot, VoiceStats } from '../engine/types'
 
 interface Props {
@@ -106,11 +106,12 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
         formatName: format.name, level, tactic: speaker?.tactic ?? 'balanced',
         myCase, theirCase, records, targetWords,
       })
-        .then(async txt => {
+        .then(async res => {
           if (cancelled) return
           setAiSrc('llm')
-          let text = txt.trim()
-          const zh = [...g.zhPoints]
+          let text = res.text.trim()
+          // 要点速览用 LLM 基于本次发言实际论点的中文摘要（不再是赛前 Case 模板的预制要点）
+          const zh = res.zh.length ? res.zh : [...g.zhPoints]
           // 篇幅不足：优先请大模型续写同口吻的新内容，杜绝内置模板拼进 LLM 稿子（那正是套话反复出现的来源）；
           // 续写失败或仍不足时由 finalize 回退内置模板兜底
           if (text.length < need) {
@@ -322,8 +323,9 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
           lastVoicePosRef.current = pos
           setRevealed(pos) // 直接对齐播放位置（允许回拉，修正时间估算的超前漂移）
         },
+        onChunk: isSpectate ? b64 => recordTtsChunk(slot.id, b64) : undefined, // 观战录音：累积本句块 MP3
         onEnd: () => { if (ttsToken.current === tk) extendRef.current() },
-        onFail: () => { if (ttsToken.current === tk) fireBrowser() },
+        onFail: () => { if (ttsToken.current === tk) { if (isSpectate) markRecordingMissed(slot.id); fireBrowser() } },
       })
       if (started) return
     }
@@ -345,6 +347,7 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       rebuildChunks(aiSpeech.text, 0)
       setSpeechRateState(dynRate) // 动态语速同步到全局倍率（speakQueued 内部读 getSpeechRate）
       setSpeechRate(dynRate)
+      if (isSpectate) startSpeechRecording(slot.id, slot.label) // 观战录音：本环节开始累积 MP3
       speakQueued(chunksRef.current, chunkBaseRef.current, false)
     }
     if (sub !== 'speaking') stopSpeak()
@@ -589,7 +592,8 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cxAuto, sub])
 
-  // 观战·盘问自动进行：提问方 AI 出题（优先针对场上真实交锋），应答方 AI 作答，TTS 朗读问答；
+  // 观战·盘问自动进行：提问方 AI 用 LLM 基于场上真实交锋现场拟题（失败回退内置题库），
+  // 应答方 LLM 作答并 TTS 朗读——问 → 答（朗读）→ 记录 → 下一轮，问答不重叠；
   // 满 CX_ROUNDS 轮后停顿片刻自动进入下一环节
   const CX_ROUNDS = 3
   useEffect(() => {
@@ -598,19 +602,54 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
       const t = window.setTimeout(() => next(null), 2500)
       return () => window.clearTimeout(t)
     }
-    const t = window.setTimeout(() => {
-      const askingCase = slot.side === 'prop' ? propCase : oppCase
-      const defendingCase = slot.side === 'prop' ? oppCase : propCase
-      const q = targetedPoi(records) ?? generatePoi(askingCase, level)
-      const a = answerPoi(q, defendingCase, level)
-      setCxLog(prev => [...prev, { q, a, byUser: false }])
-      if (ttsOn) {
-        const asker = debaters.find(d => d.side === slot.side && !d.isUser)
-        const defender = debaters.find(d => d.side !== slot.side && !d.isUser)
-        speak(q, { pace: asker?.stats.pace, voice: asker?.voice, onEnd: () => speak(a, { pace: defender?.stats.pace, voice: defender?.voice }) })
+    let cancelled = false
+    const askingCase = slot.side === 'prop' ? propCase : oppCase
+    const defendingCase = slot.side === 'prop' ? oppCase : propCase
+    const asker = debaters.find(d => d.side === slot.side && !d.isUser)
+    const defender = debaters.find(d => d.side !== slot.side && !d.isUser)
+    const ask = (q: string) => {
+      if (cancelled) return
+      if (!ttsOn) {
+        // 无 TTS：问答直接记录，下一轮稍后
+        void answerThen(q)
+        return
       }
-    }, cxLog.length === 0 ? 1500 : 7000)
-    return () => window.clearTimeout(t)
+      speak(q, { pace: asker?.stats.pace, voice: asker?.voice, onEnd: () => answerThen(q) })
+    }
+    const answerThen = async (q: string) => {
+      const cfg = loadLlmConfig()
+      let a: string
+      if (cfg.enabled && cfg.apiKey.trim()) {
+        try { a = await llmPoiAnswer(cfg, q, defendingCase, level, motion, defender?.name ?? 'Debater') }
+        catch { a = answerPoi(q, defendingCase, level) }
+      } else {
+        a = answerPoi(q, defendingCase, level)
+      }
+      if (cancelled) return
+      // 无 TTS：AI 应答直接记录，effect 凭 cxLog 变化自动排下一轮
+      if (!ttsOn) {
+        setCxLog(prev => [...prev, { q, a, byUser: false }])
+        return
+      }
+      // TTS：朗读 AI 应答，播完才记录并进入下一轮（提问方等回答方答完再提下一个问题）
+      speak(a, { pace: defender?.stats.pace, voice: defender?.voice, onEnd: () => { if (!cancelled) setCxLog(prev => [...prev, { q, a, byUser: false }]) } })
+    }
+    const t = window.setTimeout(() => {
+      const cfg = loadLlmConfig()
+      const askLlm = async () => {
+      let q: string
+      if (cfg.enabled && cfg.apiKey.trim()) {
+        try { q = await llmPoiQuestion(cfg, { motion, askingSide: slot.side, myCase: askingCase, theirCase: defendingCase, level, records }) ?? targetedPoi(records) ?? generatePoi(askingCase, level) }
+        catch { q = targetedPoi(records) ?? generatePoi(askingCase, level) }
+      } else {
+        q = targetedPoi(records) ?? generatePoi(askingCase, level)
+      }
+      if (cancelled) return
+      ask(q)
+    }
+    void askLlm()
+    }, cxLog.length === 0 ? 1500 : 2500)
+    return () => { cancelled = true; window.clearTimeout(t) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cxAuto, sub, cxLog.length])
 
@@ -630,23 +669,47 @@ export default function DebateScreen({ format, motion, level, debaters, userSide
   const [cxAiQ, setCxAiQ] = useState('')
   useEffect(() => {
     if (slot.kind === 'crossexam' && !cxByUser && cxLog.length < 2) {
+      let cancelled = false
       const t = window.setTimeout(() => {
-        // 盘问优先针对用户此前真实发言，而非照本宣科
-        const q = targetedPoi(records) ?? generatePoi(slot.side === 'prop' ? propCase : oppCase, level)
-        setCxAiQ(q)
+        const cfg = loadLlmConfig()
+        const askLlm = async () => {
+          const askingCase = slot.side === 'prop' ? propCase : oppCase
+          const defendingCase = slot.side === 'prop' ? oppCase : propCase
+          let q: string
+          if (cfg.enabled && cfg.apiKey.trim()) {
+            try { q = await llmPoiQuestion(cfg, { motion, askingSide: slot.side, myCase: askingCase, theirCase: defendingCase, level, records }) ?? targetedPoi(records) ?? generatePoi(askingCase, level) }
+            catch { q = targetedPoi(records) ?? generatePoi(askingCase, level) }
+          } else {
+            q = targetedPoi(records) ?? generatePoi(askingCase, level)
+          }
+          if (!cancelled) setCxAiQ(q)
+        }
+        void askLlm()
       }, 1200 + cxLog.length * 800)
-      return () => window.clearTimeout(t)
+      return () => { cancelled = true; window.clearTimeout(t) }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, cxLog.length])
 
-  function userAsk(q: string) {
+  async function userAsk(q: string) {
     if (!q.trim()) return
     const targetCase = slot.side === 'prop' ? propCase : oppCase
-    const a = answerPoi(q, targetCase, level)
+    const cfg = loadLlmConfig()
+    let a: string
+    if (cfg.enabled && cfg.apiKey.trim()) {
+      try { a = await llmPoiAnswer(cfg, q, targetCase, level, motion, debaters.find(d => d.side !== slot.side)?.name ?? 'Debater') }
+      catch { a = answerPoi(q, targetCase, level) }
+    } else {
+      a = answerPoi(q, targetCase, level)
+    }
     setCxLog(prev => [...prev, { q, a, byUser: true }])
     setUserQuestions(prev => [...prev, q])
     setCxInput('')
+    // AI 应答朗读（之前只显示文字没合成语音）
+    if (ttsOn) {
+      const defender = debaters.find(d => d.side !== slot.side && !d.isUser)
+      speak(a, { pace: defender?.stats.pace, voice: defender?.voice })
+    }
   }
 
   const poiWindowOpen = !!slot.poi && effElapsed >= slot.poi.startSec && effElapsed <= slot.poi.endSec

@@ -360,9 +360,10 @@ export function mergeLlmScores(base: Verdict, input: EvalInput, results: Array<L
         const note = scores.map(s => s.categories[ci]?.comment).find(Boolean)
         return `${c.label}（${c.score}/${c.max}）：${note || (baseEntry.breakdown?.[ci] ?? '')}`
       })
-      // WSDA 的 18 基准分仅在有实质发言时生效——裁判各项判 0（没填要点/无内容）时总分不应白拿基准分
+      // WSDA 的 18 基准分仅在「有实质发言且不偏离辩题」时生效——裁判判 0 或离题时总分不应白拿基准分
       const sideRecs = records.filter(r => r.speaker.side === side)
       const hasSubstance = sideRecs.some(r => (r.userNotes?.trim() || r.text).trim().length >= 40)
+        && scores.some(s => s.relevance !== 'off-topic')
       speakerScores.push({ ...baseEntry, categories: cats, total: (hasSubstance ? 18 : 0) + cats.reduce((a, c) => a + c.score, 0), comment: scores[0].comment || baseEntry.comment, breakdown })
     }
   } else {

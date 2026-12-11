@@ -1,8 +1,9 @@
 import { useEffect, useMemo } from 'react'
 import type { FormatDef, SpeechRecord, Verdict } from '../engine/types'
+import type { SpeechRecording } from '../engine/speech'
 import type { Standing } from '../engine/leaderboard'
 import type { MatchRecord } from '../engine/history'
-import { speak, stopSpeak } from '../engine/speech'
+import { speak, stopSpeak, SILENCE_GAP_B64 } from '../engine/speech'
 import { ZhToggle, ZhText } from '../components/Bilingual'
 import Leaderboard from '../components/Leaderboard'
 
@@ -18,12 +19,14 @@ interface Props {
   history: MatchRecord[]
   /** 本场各环节的发言记录（发言回顾面板） */
   records: SpeechRecord[]
+  /** 观战录音（MP3，按辩题命名下载；浏览器语音环节无录音） */
+  recordings: SpeechRecording[]
   /** 用户本场是否获胜（BP 按队伍排名，其余按持方） */
   userWon: boolean
   onRestart: () => void
 }
 
-export default function VerdictScreen({ format, motion, verdict, judgeName, userName, standings, deltas, history, records, userWon, onRestart }: Props) {
+export default function VerdictScreen({ format, motion, verdict, judgeName, userName, standings, deltas, history, records, recordings, userWon, onRestart }: Props) {
   const userScores = verdict.speakerScores.filter(s => s.speaker.isUser)
   // 离开复盘页时停止宣读
   useEffect(() => () => stopSpeak(), [])
@@ -64,6 +67,28 @@ export default function VerdictScreen({ format, motion, verdict, judgeName, user
         return { slotLabel: sl.label, speakerName: r.speaker.name, isUser: !!r.speaker.isUser, usedSec: r.usedSec, segs: segs.length ? segs : [{ text, bold: false }] }
       })
   }, [records, format])
+
+  // 录音下载：base64 → Blob，按辩题命名（MP3）
+  const safeName = (s: string) => s.replace(/[\\/:*?"<>|\n\r]+/g, '').trim().slice(0, 60) || 'speech'
+  const downloadBlob = (b64: string, filename: string) => {
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000)
+  }
+  const downloadAll = () => {
+    // 合并全场录音为一个 MP3（MP3 帧自包含，直接拼接字节即连续音频）；
+    // 不同辩位之间插入 2 秒静音间隔，便于分辨发言边界
+    const parts = recordings.filter(r => !r.missed && r.base64).map(r => atob(r.base64))
+    if (!parts.length) return
+    const bin = parts.join(SILENCE_GAP_B64)
+    downloadBlob(btoa(bin), `${safeName(motion)}.mp3`)
+  }
   return (
     <div className="mx-auto max-w-5xl px-4 pb-16">
       {/* 判决横幅 */}
@@ -178,6 +203,37 @@ export default function VerdictScreen({ format, motion, verdict, judgeName, user
                     : <span key={si}>{seg.text}</span>)}
                 </p>
               </details>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 观战录音下载：真人语音环节自动录音（MP3），按辩题命名 */}
+      {recordings.length > 0 && (
+        <section className="mt-6 rounded-xl border border-border bg-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-display text-lg font-bold text-primary">🎙 全场录音 <span className="text-xs font-normal text-muted-foreground">（观战模式自动录制 · MP3 · 按辩题命名）</span></h3>
+            <button onClick={downloadAll} disabled={!recordings.some(r => !r.missed && r.base64)}
+              className="h-9 rounded-md bg-primary px-4 text-xs font-bold text-primary-foreground disabled:opacity-40 cursor-pointer">
+              ⬇ 下载全场录音（{safeName(motion)}.mp3）
+            </button>
+          </div>
+          <div className="mt-3 space-y-1.5">
+            {recordings.map((r, i) => (
+              <div key={i} className="flex items-center gap-2 rounded-md border border-border bg-background/60 px-3 py-1.5">
+                <span className="min-w-0 flex-1 truncate text-xs">
+                  <span className="font-semibold">{r.label}</span>
+                  {r.missed
+                    ? <span className="text-muted-foreground"> · 该环节回退浏览器语音，无法录音</span>
+                    : <span className="text-muted-foreground"> · {Math.round(r.base64.length * 3 / 4 / 1024)} KB</span>}
+                </span>
+                {!r.missed && r.base64 && (
+                  <button onClick={() => downloadBlob(r.base64, `${safeName(motion)}-${safeName(r.label)}.mp3`)}
+                    className="shrink-0 rounded-md border border-primary/50 bg-primary/10 px-2.5 py-1 text-[11px] font-semibold text-primary cursor-pointer">
+                    ⬇ 下载
+                  </button>
+                )}
+              </div>
             ))}
           </div>
         </section>
