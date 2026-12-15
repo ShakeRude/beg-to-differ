@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { loadHistory, type MatchRecord } from '../engine/history'
 import { loadRecordings, deleteRecordings, loadSpeeches } from '../engine/recordings-db'
-import { SILENCE_GAP_B64, type SpeechRecording } from '../engine/speech'
+import { getBeepGapB64, type SpeechRecording } from '../engine/speech'
 import type { SpeechRecord } from '../engine/types'
 import { FORMATS } from '../engine/formats'
 
@@ -53,10 +53,12 @@ export default function HistoryScreen({ onBack }: { onBack: () => void }) {
     a.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 5000)
   }
-  const downloadAll = () => {
+  const downloadAll = async () => {
+    // 合并全场录音：不同辩位之间插入「滴」声 + 静音间隔
     const parts = recordings.filter(r => !r.missed && r.base64).map(r => atob(r.base64))
     if (!parts.length) return
-    downloadBlob(btoa(parts.join(SILENCE_GAP_B64)), `${safeName(selected!.motion)}.mp3`)
+    const gap = atob(await getBeepGapB64()) // base64 先解码成二进制再拼进字节流
+    downloadBlob(btoa(parts.join(gap)), `${safeName(selected!.motion)}.mp3`)
   }
   const removeRecordings = async () => {
     if (!selected) return

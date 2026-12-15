@@ -3,7 +3,7 @@ import type { FormatDef, SpeechRecord, Verdict } from '../engine/types'
 import type { SpeechRecording } from '../engine/speech'
 import type { Standing } from '../engine/leaderboard'
 import type { MatchRecord } from '../engine/history'
-import { speak, stopSpeak, SILENCE_GAP_B64 } from '../engine/speech'
+import { speak, stopSpeak, getBeepGapB64 } from '../engine/speech'
 import { ZhToggle, ZhText } from '../components/Bilingual'
 import Leaderboard from '../components/Leaderboard'
 
@@ -81,13 +81,13 @@ export default function VerdictScreen({ format, motion, verdict, judgeName, user
     a.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 5000)
   }
-  const downloadAll = () => {
+  const downloadAll = async () => {
     // 合并全场录音为一个 MP3（MP3 帧自包含，直接拼接字节即连续音频）；
-    // 不同辩位之间插入 2 秒静音间隔，便于分辨发言边界
+    // 不同辩位之间插入「滴」声 + 静音间隔，便于分辨发言边界
     const parts = recordings.filter(r => !r.missed && r.base64).map(r => atob(r.base64))
     if (!parts.length) return
-    const bin = parts.join(SILENCE_GAP_B64)
-    downloadBlob(btoa(bin), `${safeName(motion)}.mp3`)
+    const gap = atob(await getBeepGapB64()) // base64 先解码成二进制再拼进字节流
+    downloadBlob(btoa(parts.join(gap)), `${safeName(motion)}.mp3`)
   }
   return (
     <div className="mx-auto max-w-5xl px-4 pb-16">

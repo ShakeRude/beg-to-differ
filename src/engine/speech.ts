@@ -539,6 +539,36 @@ export function mp3SilenceB64(seconds: number): string {
 /** 辩位间隔静音（2 秒）：合并录音时在发言块之间插入 */
 export const SILENCE_GAP_B64 = mp3SilenceB64(2)
 
+/* 辩位间隔滴声：150ms 880Hz 正弦短音（10ms 淡入淡出防爆音），lamejs 编码为 MP3，
+ * 辩位切换处的声音提示——下载录音里不同辩手之间先“滴”一声再接下一段发言 */
+let beepGapCache: string | null = null
+export async function getBeepGapB64(): Promise<string> {
+  if (beepGapCache) return beepGapCache
+  try {
+    const lamejs = await import('@breezystack/lamejs')
+    const Mp3Encoder = lamejs.Mp3Encoder
+    if (!Mp3Encoder) return SILENCE_GAP_B64
+    const rate = 44100
+    const n = Math.round(rate * 0.15)
+    const samples = new Int16Array(n)
+    for (let i = 0; i < n; i++) {
+      const fade = Math.min(1, i / (rate * 0.01), (n - i) / (rate * 0.01))
+      samples[i] = Math.round(Math.sin(2 * Math.PI * 880 * (i / rate)) * 12000 * fade)
+    }
+    const enc = new Mp3Encoder(1, rate, 128)
+    const parts: number[] = []
+    let out = enc.encodeBuffer(samples)
+    while (out.length > 0) { parts.push(...out); out = enc.encodeBuffer(new Int16Array(0)) }
+    parts.push(...enc.flush())
+    let bin = ''
+    for (const b of parts) bin += String.fromCharCode(b)
+    beepGapCache = btoa(bin) + mp3SilenceB64(0.5) // 滴声 + 0.5 秒收尾静音
+    return beepGapCache
+  } catch {
+    return SILENCE_GAP_B64 // 编码不可用时退回纯静音间隔
+  }
+}
+
 /** 测试豆包语音：合成并播放一句示例，失败抛错（供设置页自检） */
 export async function testVolcVoice(): Promise<void> {
   stopSpeak() // 试听前停掉正在进行的朗读，避免与比赛语音叠音
