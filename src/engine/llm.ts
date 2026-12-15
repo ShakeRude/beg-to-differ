@@ -423,8 +423,8 @@ export async function llmScoreSpeech(cfg: LlmConfig, p: {
   }
 }
 
-/** 裁判英文 RFD：基于真实发言与评分生成现场判决理由 */
-export async function llmRfd(cfg: LlmConfig, v: Verdict, motion: string, userName: string, records: SpeechRecord[] = []): Promise<string> {
+/** 裁判 RFD（中英双版）：基于真实发言与评分生成现场判决理由——中文版不再是内置模板 */
+export async function llmRfd(cfg: LlmConfig, v: Verdict, motion: string, userName: string, records: SpeechRecord[] = []): Promise<{ en: string; zh: string }> {
   const scores = v.speakerScores.map(s => `${s.speaker.name} (${s.speaker.side}): ${s.total}`).join(', ')
   const userNotes = v.speakerScores
     .filter(s => s.speaker.name === userName)
@@ -444,6 +444,10 @@ export async function llmRfd(cfg: LlmConfig, v: Verdict, motion: string, userNam
     `Judge notes on the human debater ${userName}: ${userNotes || '(no notes)'}`,
     `Key user weaknesses identified: ${v.weaknesses.join(', ') || 'none'}.`,
     'Deliver a spoken RFD of 180-260 English words: explain which side won the key clashes and WHY (mechanisms, weighing, evidence), name specific arguments, then give the human debater 2 concrete pieces of feedback — one praise quoting something they actually argued, one correction. Speak in second person to them. No headings, flowing speech.',
+    'Then output a line "ZH:" followed by a natural, fluent Chinese translation of the SAME RFD (same content, same judge voice — 裁判口吻的中文宣读稿，不要复述模板套话).',
   ].join('\n')
-  return chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Deliver your RFD now.' }], { maxTokens: 600, timeoutMs: 45000, temperature: 0.6 })
+  const raw = await chat(cfg, [{ role: 'system', content: system }, { role: 'user', content: 'Deliver your RFD now.' }], { maxTokens: 900, timeoutMs: 45000, temperature: 0.6 })
+  const en = /^([\s\S]*?)(?:\nZH:|$)/i.exec(raw)?.[1]?.trim() ?? raw
+  const zh = /ZH:\s*([\s\S]*)$/i.exec(raw)?.[1]?.trim() ?? ''
+  return { en, zh }
 }

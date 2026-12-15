@@ -29,10 +29,11 @@ export interface GameConfig {
   spectate: boolean
 }
 
-export default function SetupScreen({ onStart, onDaily, onStats }: {
+export default function SetupScreen({ onStart, onDaily, onStats, onHistory }: {
   onStart: (c: GameConfig) => void
   onDaily: () => void
   onStats: () => void
+  onHistory: () => void
 }) {
   const [formatId, setFormatId] = useState<FormatId>('jwsd')
   const [level, setLevel] = useState<Level>('intermediate')
@@ -181,6 +182,14 @@ export default function SetupScreen({ onStart, onDaily, onStats }: {
             点击上方一个赛制卡片，展开完整赛前设置（辩题 → 级别 → 辩位 → 选手阵容 → 战术开关 → 开赛）
           </p>
         )}
+      </section>
+
+      {/* 比赛历史：任何时候都可见——回看过往每场的赛后复盘与录音 */}
+      <section>
+        <button onClick={onHistory}
+          className="mt-4 flex items-center gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-sm text-foreground transition hover:border-primary/60 hover:text-primary cursor-pointer">
+          🗂 比赛历史 <span className="text-xs text-muted-foreground">回看过往每场的赛后复盘与录音</span>
+        </button>
       </section>
 
       {showArsenal && <Arsenal motion={effectiveMotion} onClose={() => setShowArsenal(false)} />}

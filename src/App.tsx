@@ -5,6 +5,7 @@ import PrepScreen from './sections/PrepScreen'
 import DebateScreen from './sections/DebateScreen'
 import VerdictScreen from './sections/VerdictScreen'
 import StatsScreen from './sections/StatsScreen'
+import HistoryScreen from './sections/HistoryScreen'
 import { FORMATS } from './engine/formats'
 import { MOTION_BANK } from './engine/motions'
 import { detectTheme } from './engine/topics'
@@ -13,11 +14,12 @@ import { buildPrepScript, buildSoloPrepScript } from './engine/prep'
 import { adjudicate, mergeLlmScores } from './engine/judge'
 import { loadLlmConfig, llmRfd, llmScoreSpeech } from './engine/llm'
 import { getRecordings, clearRecordings, type SpeechRecording } from './engine/speech'
+import { saveRecordings, saveSpeeches } from './engine/recordings-db'
 import { applyMatchPoints, bumpWeakness, sortedStandings, type Standing } from './engine/leaderboard'
 import { addRecord, dailyMotion, markDailyDone, recordsForMotion, type MatchRecord } from './engine/history'
 import type { Debater, FormatDef, SpeechRecord, Verdict } from './engine/types'
 
-type Phase = 'setup' | 'coach' | 'prep' | 'debate' | 'aiScoring' | 'verdict' | 'stats' | 'daily'
+type Phase = 'setup' | 'coach' | 'prep' | 'debate' | 'aiScoring' | 'verdict' | 'stats' | 'daily' | 'history'
 
 export default function App() {
   const [phase, setPhase] = useState<Phase>('setup')
@@ -120,17 +122,25 @@ export default function App() {
       won,
       winner: v.winner,
       weaknesses: v.weaknesses,
+      spectate: !!config.spectate,
+      verdict: v, // 复盘快照：历史页可回看评分单/RFD/反馈
+      hasRecordings: !!config.spectate && getRecordings().some(r => !r.missed && r.base64), // 录音已存 IndexedDB
     })
     setMotionHistory(recordsForMotion(config.motion, rec.id))
     setMatchRecords(records)
     setSpectateRecordings(getRecordings()) // 观战录音（真人语音环节）
+    // 录音与讲稿持久化到 IndexedDB——关掉页面后仍可在历史页回看讲稿、下载录音
+    if (config.spectate) {
+      void saveRecordings(rec.id, getRecordings())
+      void saveSpeeches(rec.id, records)
+    }
 
     setVerdict(v)
     setPhase('verdict')
     // 在线 AI：裁判英文 RFD 由大模型基于真实交锋与评分实时撰写（语音宣读更贴近现场）；失败保留内置版
     if (cfg.enabled && cfg.apiKey.trim()) {
       llmRfd(cfg, v, config.motion, config.userName, records)
-        .then(rfdEn => setVerdict(prev => (prev ? { ...prev, rfdEn } : prev)))
+        .then(({ en, zh }) => setVerdict(prev => (prev ? { ...prev, rfdEn: en, rfd: zh || prev.rfd } : prev)))
         .catch(() => { /* 回退内置 RFD */ })
     }
   }
@@ -143,7 +153,7 @@ export default function App() {
     return { motion: m.text, side }
   }, [])
 
-  const phaseLabel = { setup: '① 赛前设置', coach: '② 赛前教练辅导', prep: '② 团队讨论 15:00', debate: '③ 正式比赛', aiScoring: '④ AI 裁判评分中', verdict: '④ 裁判复盘与积分榜', stats: '📊 数据中心', daily: '🌅 每日一题' }[phase]
+  const phaseLabel = { setup: '① 赛前设置', coach: '② 赛前教练辅导', prep: '② 团队讨论 15:00', debate: '③ 正式比赛', aiScoring: '④ AI 裁判评分中', verdict: '④ 裁判复盘与积分榜', stats: '📊 数据中心', daily: '🌅 每日一题', history: '🗂 比赛历史' }[phase]
 
   return (
     <div className="min-h-dvh chamber-bg">
@@ -172,9 +182,11 @@ export default function App() {
       </header>
 
       <main className="py-6">
-        {phase === 'setup' && <SetupScreen onStart={start} onDaily={() => setPhase('daily')} onStats={() => setPhase('stats')} />}
+        {phase === 'setup' && <SetupScreen onStart={start} onDaily={() => setPhase('daily')} onStats={() => setPhase('stats')} onHistory={() => setPhase('history')} />}
 
         {phase === 'stats' && <StatsScreen onBack={() => setPhase('setup')} />}
+
+        {phase === 'history' && <HistoryScreen onBack={() => setPhase('setup')} />}
 
         {phase === 'daily' && (
           <CoachScreen

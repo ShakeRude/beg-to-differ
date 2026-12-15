@@ -1,6 +1,6 @@
 /** 比赛历史档案：同题回放、短板趋势、自定义辩题导入、每日一题打卡 */
 import { detectTheme } from './topics'
-import type { FormatId, Level } from './types'
+import type { FormatId, Level, Verdict } from './types'
 import type { MotionEntry } from './motions'
 
 export interface MatchRecord {
@@ -15,6 +15,12 @@ export interface MatchRecord {
   won: boolean
   winner: string
   weaknesses: string[]
+  /** 观战学习模式（未占辩位、双方全 AI） */
+  spectate: boolean
+  /** 赛后复盘快照（评分单/比分/RFD/反馈），供历史页复盘展示 */
+  verdict?: Verdict
+  /** 是否有可下载录音（IndexedDB 持久化） */
+  hasRecordings?: boolean
 }
 
 const HKEY = 'debate-history-v1'
